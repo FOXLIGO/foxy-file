@@ -1,3 +1,0 @@
-Made for rustyfiles by Jokwa (https://github.com/jokwa135); not converted from a Zed theme.
-File: theme.toml
-Licence: MIT (Copyright (c) 2026 Jokwa)
