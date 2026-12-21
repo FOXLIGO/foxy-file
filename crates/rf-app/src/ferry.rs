@@ -917,7 +917,8 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .child(button("lan-reject", p, "Reject", move |_, cx| {
                     crate::lan_share::reject_device(&did_r);
                     cx.refresh_windows();
-                })),
+                }))
+                .into_any_element(),
         ));
     }
     for peer in &lan.peers {
@@ -926,7 +927,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             L::Smartphone,
             &peer.name,
             Some(&format!("{} • {}:{}", peer.os, peer.ip, peer.port)),
-            div().text_xs().text_color(p.muted).child("Online on WiFi").into_any_element(),
+            div().text_xs().text_color(p.text_secondary).child("Online on WiFi").into_any_element(),
         ));
     }
     v.push(section(p, "Ferry (PC-to-PC)"));
