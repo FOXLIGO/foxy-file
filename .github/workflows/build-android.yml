@@ -8,6 +8,9 @@ on:
       - '.github/workflows/build-android.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -20,11 +23,32 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
-      - name: Build Debug APK
+      - name: Generate Release Keystore
+        working-directory: android/app
+        run: |
+          keytool -genkeypair -v -keystore release.keystore -alias rustyfile \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass rustyfile123 -keypass rustyfile123 \
+            -dname "CN=RustyFile, O=FOXLIGO, C=IN"
+      - name: Build Shrunk Signed Release APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/RustyFile-Android.apk
+          ls -lh app/build/outputs/apk/release/RustyFile-Android.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: rustyfile-android-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: rustyfile-android-release-apk
+          path: android/app/build/outputs/apk/release/RustyFile-Android.apk
           if-no-files-found: error
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view android-latest >/dev/null 2>&1; then
+            gh release upload android-latest android/app/build/outputs/apk/release/RustyFile-Android.apk --clobber
+          else
+            gh release create android-latest android/app/build/outputs/apk/release/RustyFile-Android.apk \
+              --title "RustyFile Android (Offline LAN)" \
+              --notes "Signed, R8-shrunk Release APK for offline LAN file sharing with RustyFile PC."
+          fi
