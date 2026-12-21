@@ -868,14 +868,76 @@ pub(crate) fn send(peer: &Peer, paths: Vec<PathBuf>, cx: &mut App) {
 /// Settings > Ferry.
 pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     use crate::settings_view::{button, card, dropdown, section, switch};
+    crate::lan_share::ensure_discovery_started();
+    let lan = crate::lan_share::status();
+    let default_share_dir = inbox_of(s);
+    let share_name = name_of(s);
+    let lan_desc = if lan.active {
+        format!(
+            "Sharing on WiFi: {}  •  Port {}  •  PIN: {}  •  Folder: {}",
+            lan.local_ips.join(", "),
+            lan.port,
+            lan.pin,
+            lan.shared_dir.display()
+        )
+    } else {
+        "1-click local WiFi share for your Android phone & nearby devices (PIN + Approval required, 100% offline)".to_string()
+    };
+    let mut v = vec![
+        section(p, "WiFi Share (Phone & LAN)"),
+        card(
+            p,
+            L::Wifi,
+            "Share PC Folder on WiFi",
+            Some(lan_desc.as_str()),
+            switch("lan-share-on", p, lan.active, move |_, cx| {
+                if crate::lan_share::status().active {
+                    crate::lan_share::stop_sharing();
+                } else {
+                    let _ = crate::lan_share::start_sharing(default_share_dir.clone(), share_name.clone());
+                }
+                cx.refresh_windows();
+            }),
+        ),
+    ];
+    for req in &lan.pending {
+        let did_a = req.device_id.clone();
+        let did_r = req.device_id.clone();
+        v.push(card(
+            p,
+            L::ShieldAlert,
+            &format!("{} wants to connect", req.device_name),
+            Some(&format!("IP: {} — Approve access to your shared folder?", req.ip)),
+            h_flex()
+                .gap_2()
+                .child(button("lan-approve", p, "Approve", move |_, cx| {
+                    crate::lan_share::approve_device(&did_a);
+                    cx.refresh_windows();
+                }))
+                .child(button("lan-reject", p, "Reject", move |_, cx| {
+                    crate::lan_share::reject_device(&did_r);
+                    cx.refresh_windows();
+                })),
+        ));
+    }
+    for peer in &lan.peers {
+        v.push(card(
+            p,
+            L::Smartphone,
+            &peer.name,
+            Some(&format!("{} • {}:{}", peer.os, peer.ip, peer.port)),
+            div().text_xs().text_color(p.muted).child("Online on WiFi").into_any_element(),
+        ));
+    }
+    v.push(section(p, "Ferry (PC-to-PC)"));
     let on = s.ferry_enabled;
-    let mut v = vec![card(
+    v.push(card(
         p,
         L::Send,
         t!("Ferry'yi kullan"),
         Some(t!("Aynı ağdaki rustyfiles'lar birbirini bulur; dosyalar şifreli olarak doğrudan cihazdan cihaza gider, sunucu ya da hesap yok. Açınca Windows Güvenlik Duvarı rustyfiles'ın ağı kullanmasına izin vermenizi isteyebilir: özel ağlar için izin verin.")),
         switch("ferry-on", p, on, move |_, cx| settings::update(cx, |s| s.ferry_enabled = !on)),
-    )];
+    ));
     if !on {
         return v;
     }
