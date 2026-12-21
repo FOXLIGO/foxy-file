@@ -26,29 +26,33 @@ jobs:
       - name: Generate Release Keystore
         working-directory: android/app
         run: |
-          keytool -genkeypair -v -keystore release.keystore -alias rustyfile \
+          keytool -genkeypair -v -keystore release.keystore -alias foxyfile \
             -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass rustyfile123 -keypass rustyfile123 \
-            -dname "CN=RustyFile, O=FOXLIGO, C=IN"
+            -storepass foxyfile123 -keypass foxyfile123 \
+            -dname "CN=FoxyFile, O=FOXLIGO, C=IN"
       - name: Build Shrunk Signed Release APK
         working-directory: android
+        env:
+          KEYSTORE_PASSWORD: foxyfile123
+          KEY_ALIAS: foxyfile
+          KEY_PASSWORD: foxyfile123
         run: |
           gradle assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/RustyFile-Android.apk
-          ls -lh app/build/outputs/apk/release/RustyFile-Android.apk
+          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/FoxyFile-Android.apk
+          ls -lh app/build/outputs/apk/release/FoxyFile-Android.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: rustyfile-android-release-apk
-          path: android/app/build/outputs/apk/release/RustyFile-Android.apk
+          name: foxyfile-android-release-apk
+          path: android/app/build/outputs/apk/release/FoxyFile-Android.apk
           if-no-files-found: error
       - name: Publish to GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view android-latest >/dev/null 2>&1; then
-            gh release upload android-latest android/app/build/outputs/apk/release/RustyFile-Android.apk --clobber
+            gh release upload android-latest android/app/build/outputs/apk/release/FoxyFile-Android.apk --clobber
           else
-            gh release create android-latest android/app/build/outputs/apk/release/RustyFile-Android.apk \
-              --title "RustyFile Android (Offline LAN)" \
-              --notes "Signed, R8-shrunk Release APK for offline LAN file sharing with RustyFile PC."
+            gh release create android-latest android/app/build/outputs/apk/release/FoxyFile-Android.apk \
+              --title "Foxy File Android (Offline LAN)" \
+              --notes "Signed, R8-shrunk Release APK for offline LAN file sharing with Foxy File PC."
           fi

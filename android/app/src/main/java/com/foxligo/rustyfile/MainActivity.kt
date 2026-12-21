@@ -60,7 +60,7 @@ fun RustyFileApp() {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("RustyFile (Offline LAN)") },
+                title = { Text("Foxy File (Offline LAN)") },
                 actions = {
                     if (needsAllFilesPerm) {
                         TextButton(onClick = {
@@ -264,13 +264,13 @@ fun WifiShareScreen(
                             if (!item.isDir) {
                                 TextButton(onClick = {
                                     val rel = if (remotePath.isEmpty()) item.name else "$remotePath/${item.name}"
-                                    val dlDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "RustyFile").apply { mkdirs() }
+                                    val dlDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "FoxyFile").apply { mkdirs() }
                                     val dest = File(dlDir, item.name)
                                     thread {
                                         try {
                                             LanShareEngine.downloadRemoteFile(activePeer.ip, activePeer.port, activeToken, rel, dest)
                                             (ctx as? ComponentActivity)?.runOnUiThread {
-                                                Toast.makeText(ctx, "Saved to Downloads/RustyFile/${item.name}", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(ctx, "Saved to Downloads/FoxyFile/${item.name}", Toast.LENGTH_SHORT).show()
                                             }
                                         } catch (e: Exception) {
                                             (ctx as? ComponentActivity)?.runOnUiThread {

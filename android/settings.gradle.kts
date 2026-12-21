@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "RustyFileAndroid"
+rootProject.name = "FoxyFileAndroid"
 include(":app")

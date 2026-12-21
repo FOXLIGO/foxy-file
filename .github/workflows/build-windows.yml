@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-x64:
     runs-on: windows-latest
@@ -20,12 +23,24 @@ jobs:
           cargo test -p rf-app --lib lan_share
       - name: Release build (Windows x64)
         run: cargo build --release -p rf-app -p rf-dialog -p rf-launcher
+      - name: Package Windows release
+        run: |
+          Copy-Item target/release/rustyfiles.exe FoxyFile-Windows-x64.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: rusty-file-win64
+          name: foxy-file-win64
           path: |
-            target/release/rustyfiles.exe
+            FoxyFile-Windows-x64.exe
             target/release/directlook.exe
             target/release/rustyfiles_dialog.dll
             LICENSE
           if-no-files-found: error
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (gh release view windows-latest 2>$null) {
+            gh release upload windows-latest FoxyFile-Windows-x64.exe --clobber
+          } else {
+            gh release create windows-latest FoxyFile-Windows-x64.exe --title "Foxy File Windows x64 (Offline)" --notes "100% offline Windows x64 build with local WiFi LAN sharing."
+          }
