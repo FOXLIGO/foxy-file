@@ -10,6 +10,9 @@ import android.os.StatFs
 import android.os.storage.StorageManager
 import android.provider.MediaStore
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class StorageKind { INTERNAL, SD_CARD, USB_DRIVE }
 
@@ -51,6 +54,13 @@ data class InstalledAppInfo(
     val isSystem: Boolean
 )
 
+data class AnalyzedEntry(
+    val file: File,
+    val name: String,
+    val isDir: Boolean,
+    val sizeBytes: Long
+)
+
 data class HomeStats(
     val volumes: List<StorageVolumeInfo>,
     val downloads: CategorySummary,
@@ -73,11 +83,25 @@ object StorageIndex {
     fun formatSize(bytes: Long): String {
         if (bytes < 1024L) return "$bytes B"
         val kb = bytes / 1024.0
-        if (kb < 1024.0) return String.format("%.1f KB", kb)
+        if (kb < 1024.0) return String.format(Locale.ENGLISH, "%.1f KB", kb)
         val mb = kb / 1024.0
-        if (mb < 1024.0) return String.format("%.1f MB", mb)
+        if (mb < 1024.0) return String.format(Locale.ENGLISH, "%.1f MB", mb)
         val gb = mb / 1024.0
-        return String.format("%.1f GB", gb)
+        return String.format(Locale.ENGLISH, "%.1f GB", gb)
+    }
+
+    fun formatDate(ms: Long): String {
+        return SimpleDateFormat("dd MMM yyyy", Locale.ENGLISH).format(Date(ms))
+    }
+
+    fun volumeUsedPercent(dir: File): Int {
+        val (used, total) = statBytes(dir)
+        return ((used * 100) / total).toInt().coerceIn(0, 100)
+    }
+
+    fun countDirItems(dir: File, showHidden: Boolean): Int {
+        val list = dir.listFiles() ?: return 0
+        return if (showHidden) list.size else list.count { !it.name.startsWith(".") }
     }
 
     fun getStorageVolumes(ctx: Context): List<StorageVolumeInfo> {
@@ -94,7 +118,6 @@ object StorageIndex {
             )
         )
 
-        // Detect external SD card & USB OTG pendrives only when present/mounted
         try {
             val sm = ctx.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
             if (sm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -320,8 +343,7 @@ object StorageIndex {
 
     fun queryInstalledApps(ctx: Context): List<InstalledAppInfo> {
         val pm = ctx.packageManager
-        val flags = PackageManager.GET_META_DATA
-        val pkgs = pm.getInstalledPackages(flags)
+        val pkgs = pm.getInstalledPackages(PackageManager.GET_META_DATA)
         val out = ArrayList<InstalledAppInfo>(pkgs.size)
         for (p in pkgs) {
             val ai = p.applicationInfo ?: continue
@@ -370,16 +392,17 @@ object StorageIndex {
         )
     }
 
-    fun analyzeFolderSizes(root: File): List<Pair<String, Long>> {
+    fun analyzeFolderSizes(root: File): List<AnalyzedEntry> {
         val children = root.listFiles() ?: return emptyList()
-        return children.filter { !it.name.startsWith(".") }.map { f ->
-            f.name to quickDirSize(f, 0)
-        }.sortedByDescending { it.second }
+        return children.map { f ->
+            val sz = if (f.isFile) f.length() else quickDirSize(f, 0)
+            AnalyzedEntry(file = f, name = f.name, isDir = f.isDirectory, sizeBytes = sz)
+        }.sortedByDescending { it.sizeBytes }
     }
 
     private fun quickDirSize(f: File, depth: Int): Long {
         if (f.isFile) return f.length()
-        if (depth >= 4) return 0L
+        if (depth >= 6) return 0L
         var sum = 0L
         val list = f.listFiles() ?: return 0L
         for (child in list) {

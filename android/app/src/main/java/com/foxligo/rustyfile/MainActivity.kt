@@ -1,5 +1,6 @@
 package com.foxligo.rustyfile
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -7,26 +8,36 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -34,16 +45,29 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import java.io.File
 import kotlin.concurrent.thread
 
+enum class SortField { NAME, SIZE, DATE }
+
+data class FileClipboard(
+    val file: File,
+    val isMove: Boolean
+)
+
 sealed class Screen {
     data object Home : Screen()
-    data class DirBrowser(val title: String, val root: File, val current: File = root) : Screen()
+    data class DirBrowser(
+        val title: String,
+        val root: File,
+        val kind: StorageKind,
+        val current: File = root
+    ) : Screen()
     data class CategoryFolders(val title: String, val groups: List<FolderGroup>, val selected: FolderGroup? = null) : Screen()
     data object Apps : Screen()
     data object NewFiles : Screen()
-    data object Analyzer : Screen()
+    data class Analyzer(val target: File, val title: String) : Screen()
     data object Remote : Screen()
     data object LanShare : Screen()
 }
@@ -63,13 +87,44 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(
                 colorScheme = lightColorScheme(
                     primary = Color(0xFF212121),
-                    surface = Color(0xFFF9F9FB),
-                    background = Color(0xFFF9F9FB)
+                    surface = Color(0xFFFFFFFF),
+                    background = Color(0xFFFFFFFF)
                 )
             ) {
                 FoxyFileApp()
             }
         }
+    }
+}
+
+fun openFileWithSystem(ctx: Context, file: File) {
+    try {
+        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+        val ext = file.extension.lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(Intent.createChooser(intent, "Open with"))
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "Cannot open: ${e.message}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+fun shareFileWithSystem(ctx: Context, file: File) {
+    try {
+        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+        val ext = file.extension.lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(Intent.createChooser(intent, "Share ${file.name}"))
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "Share failed: ${e.message}", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -82,7 +137,18 @@ fun FoxyFileApp() {
     var refreshTick by remember { mutableIntStateOf(0) }
     var lanTick by remember { mutableIntStateOf(0) }
 
-    // Connected peer session for sending/downloading across screens
+    // DirBrowser view state
+    var showSearch by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var sortField by remember { mutableStateOf(SortField.NAME) }
+    var sortAsc by remember { mutableStateOf(true) }
+    var showHidden by remember { mutableStateOf(false) }
+    var showSortDialog by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var clipboard by remember { mutableStateOf<FileClipboard?>(null) }
+
+    // Connected LAN peer session
     var activePeer by remember { mutableStateOf<DiscoveredPeer?>(null) }
     var activeToken by remember { mutableStateOf<String?>(null) }
     var remotePath by remember { mutableStateOf("") }
@@ -101,15 +167,15 @@ fun FoxyFileApp() {
     }
 
     BackHandler(enabled = screen != Screen.Home) {
+        showSearch = false
+        searchQuery = ""
         screen = when (val s = screen) {
             is Screen.DirBrowser -> {
                 if (s.current.absolutePath != s.root.absolutePath) {
                     s.copy(current = s.current.parentFile ?: s.root)
                 } else Screen.Home
             }
-            is Screen.CategoryFolders -> {
-                if (s.selected != null) s.copy(selected = null) else Screen.Home
-            }
+            is Screen.CategoryFolders -> if (s.selected != null) s.copy(selected = null) else Screen.Home
             else -> Screen.Home
         }
     }
@@ -117,17 +183,17 @@ fun FoxyFileApp() {
     val needsAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()
     val headerTitle = when (val s = screen) {
         Screen.Home -> "Foxy File"
-        is Screen.DirBrowser -> s.current.name.ifEmpty { s.title }
+        is Screen.DirBrowser -> if (s.current.absolutePath == s.root.absolutePath) s.title else s.current.name
         is Screen.CategoryFolders -> s.selected?.folderName ?: s.title
         Screen.Apps -> "Apps"
         Screen.NewFiles -> "New files (24h)"
-        Screen.Analyzer -> "Storage Analyzer"
+        is Screen.Analyzer -> "Analyze: ${s.title}"
         Screen.Remote -> "Remote"
         Screen.LanShare -> "Access from other devices"
     }
 
     Scaffold(
-        containerColor = Color(0xFFF9F9FB),
+        containerColor = Color.White,
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -143,6 +209,8 @@ fun FoxyFileApp() {
                         }
                     } else {
                         IconButton(onClick = {
+                            showSearch = false
+                            searchQuery = ""
                             screen = when (val s = screen) {
                                 is Screen.DirBrowser -> if (s.current.absolutePath != s.root.absolutePath) s.copy(current = s.current.parentFile ?: s.root) else Screen.Home
                                 is Screen.CategoryFolders -> if (s.selected != null) s.copy(selected = null) else Screen.Home
@@ -153,16 +221,75 @@ fun FoxyFileApp() {
                         }
                     }
                 },
-                title = { Text(headerTitle, fontSize = 18.sp, fontWeight = FontWeight.Medium) },
+                title = {
+                    if (showSearch && screen is Screen.DirBrowser) {
+                        TextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("Search folder...", color = Color(0xFFB0B0B0)) },
+                            singleLine = true,
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White,
+                                cursorColor = Color.White,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        Text(headerTitle, fontSize = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                },
                 actions = {
                     if (needsAllFiles) {
                         TextButton(onClick = {
                             val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${ctx.packageName}"))
                             ctx.startActivity(i)
-                        }) { Text("Allow Files", color = Color(0xFFFFC107)) }
+                        }) { Text("Allow", color = Color(0xFFFFC107)) }
                     }
-                    IconButton(onClick = { refreshTick++ }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+                    if (screen is Screen.DirBrowser) {
+                        IconButton(onClick = {
+                            showSearch = !showSearch
+                            if (!showSearch) searchQuery = ""
+                        }) {
+                            Icon(if (showSearch) Icons.Default.Close else Icons.Default.Search, contentDescription = "Search")
+                        }
+                        IconButton(onClick = { showSortDialog = true }) {
+                            SortSlidersIcon()
+                        }
+                        Box {
+                            IconButton(onClick = { showOverflowMenu = true }) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More")
+                            }
+                            DropdownMenu(expanded = showOverflowMenu, onDismissRequest = { showOverflowMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Analyze (by size)") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        val s = screen as? Screen.DirBrowser ?: return@DropdownMenuItem
+                                        val label = if (s.current.absolutePath == s.root.absolutePath) s.title else s.current.name
+                                        screen = Screen.Analyzer(s.current, label)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("New folder") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showNewFolderDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Refresh") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        refreshTick++
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             )
@@ -172,7 +299,11 @@ fun FoxyFileApp() {
             when (val s = screen) {
                 Screen.Home -> HomeGridScreen(
                     stats = homeStats,
-                    onOpenDir = { title, dir -> screen = Screen.DirBrowser(title, dir) },
+                    onOpenDir = { title, dir, kind ->
+                        showSearch = false
+                        searchQuery = ""
+                        screen = Screen.DirBrowser(title, dir, kind)
+                    },
                     onOpenMedia = { title, uri ->
                         thread {
                             val groups = StorageIndex.queryFolderGroups(ctx, uri)
@@ -191,16 +322,32 @@ fun FoxyFileApp() {
                     },
                     onOpenApps = { screen = Screen.Apps },
                     onOpenNewFiles = { screen = Screen.NewFiles },
-                    onOpenAnalyzer = { screen = Screen.Analyzer },
+                    onOpenAnalyzer = {
+                        screen = Screen.Analyzer(Environment.getExternalStorageDirectory(), "Main storage")
+                    },
                     onOpenRemote = { screen = Screen.Remote },
                     onOpenLanShare = { screen = Screen.LanShare }
                 )
                 is Screen.DirBrowser -> DirectoryBrowserScreen(
-                    dir = s.current,
+                    state = s,
+                    searchQuery = searchQuery,
+                    sortField = sortField,
+                    sortAsc = sortAsc,
+                    showHidden = showHidden,
+                    refreshTick = refreshTick,
+                    clipboard = clipboard,
                     connectedPeer = activePeer,
                     connectedToken = activeToken,
                     remotePath = remotePath,
-                    onOpenFolder = { next -> screen = s.copy(current = next) }
+                    onGoHome = { screen = Screen.Home },
+                    onNavigateTo = { next -> screen = s.copy(current = next) },
+                    onAnalyzeHere = {
+                        val label = if (s.current.absolutePath == s.root.absolutePath) s.title else s.current.name
+                        screen = Screen.Analyzer(s.current, label)
+                    },
+                    onSetClipboard = { cb -> clipboard = cb },
+                    onClearClipboard = { clipboard = null },
+                    onRefresh = { refreshTick++ }
                 )
                 is Screen.CategoryFolders -> CategoryFoldersScreen(
                     state = s,
@@ -211,7 +358,10 @@ fun FoxyFileApp() {
                 )
                 Screen.Apps -> AppsScreen()
                 Screen.NewFiles -> NewFiles24hScreen(activePeer, activeToken, remotePath)
-                Screen.Analyzer -> AnalyzerScreen()
+                is Screen.Analyzer -> AnalyzerScreen(
+                    targetDir = s.target,
+                    onDrillDown = { sub -> screen = Screen.Analyzer(sub, sub.name) }
+                )
                 Screen.Remote -> RemotePlaceholderScreen()
                 Screen.LanShare -> LanShareScreen(
                     tick = lanTick,
@@ -246,12 +396,71 @@ fun FoxyFileApp() {
             }
         }
     }
+
+    if (showSortDialog) {
+        AlertDialog(
+            onDismissRequest = { showSortDialog = false },
+            title = { Text("Sort & View") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { sortField = SortField.NAME }) {
+                        RadioButton(selected = sortField == SortField.NAME, onClick = { sortField = SortField.NAME })
+                        Text("Name")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { sortField = SortField.SIZE }) {
+                        RadioButton(selected = sortField == SortField.SIZE, onClick = { sortField = SortField.SIZE })
+                        Text("Size")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { sortField = SortField.DATE }) {
+                        RadioButton(selected = sortField == SortField.DATE, onClick = { sortField = SortField.DATE })
+                        Text("Date")
+                    }
+                    HorizontalDivider()
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Ascending order", modifier = Modifier.weight(1f))
+                        Switch(checked = sortAsc, onCheckedChange = { sortAsc = it })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Show hidden files", modifier = Modifier.weight(1f))
+                        Switch(checked = showHidden, onCheckedChange = { showHidden = it })
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSortDialog = false }) { Text("Done") }
+            }
+        )
+    }
+
+    if (showNewFolderDialog && screen is Screen.DirBrowser) {
+        var name by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showNewFolderDialog = false },
+            title = { Text("New folder") },
+            text = {
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Folder name") }, singleLine = true)
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val dir = (screen as Screen.DirBrowser).current
+                    if (name.isNotBlank()) {
+                        File(dir, name.trim()).mkdirs()
+                        refreshTick++
+                    }
+                    showNewFolderDialog = false
+                }) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 @Composable
 fun HomeGridScreen(
     stats: HomeStats?,
-    onOpenDir: (String, File) -> Unit,
+    onOpenDir: (String, File, StorageKind) -> Unit,
     onOpenMedia: (String, Uri) -> Unit,
     onOpenDocs: () -> Unit,
     onOpenApps: () -> Unit,
@@ -265,7 +474,6 @@ fun HomeGridScreen(
 
     val tiles = buildList {
         val vols = stats?.volumes ?: listOf(StorageVolumeInfo("Main storage", mainDir, StorageKind.INTERNAL, 0L, 1L))
-        // 1. Main Storage + 2. Dynamic SD Card / USB Pendrive (only when mounted)
         for (vol in vols) {
             val icon = when (vol.kind) {
                 StorageKind.INTERNAL -> TileIconKind.MAIN_STORAGE
@@ -273,22 +481,19 @@ fun HomeGridScreen(
                 StorageKind.USB_DRIVE -> TileIconKind.USB_DRIVE
             }
             val sub = "${StorageIndex.formatSize(vol.usedBytes)} / ${StorageIndex.formatSize(vol.totalBytes)}"
-            add(HomeTile(vol.name, sub, icon) { onOpenDir(vol.name, vol.path) })
+            add(HomeTile(vol.name, sub, icon) { onOpenDir(vol.name, vol.path, vol.kind) })
         }
-        // 3. Downloads
         val dl = stats?.downloads
         add(
             HomeTile(
                 "Downloads",
                 if (dl != null) "${StorageIndex.formatSize(dl.totalBytes)} (${dl.count})" else "...",
                 TileIconKind.DOWNLOADS
-            ) { onOpenDir("Downloads", dlDir) }
+            ) { onOpenDir("Downloads", dlDir, StorageKind.INTERNAL) }
         )
-        // 4. Storage Analyzer
         val mainVol = vols.firstOrNull()
         val pct = if (mainVol != null && mainVol.totalBytes > 0) ((mainVol.usedBytes * 100) / mainVol.totalBytes).toInt() else 0
         add(HomeTile("Storage Analyzer", "$pct% used", TileIconKind.ANALYZER, onOpenAnalyzer))
-        // 5. Images
         val img = stats?.images
         add(
             HomeTile(
@@ -297,7 +502,6 @@ fun HomeGridScreen(
                 TileIconKind.IMAGES
             ) { onOpenMedia("Images", MediaStore.Images.Media.EXTERNAL_CONTENT_URI) }
         )
-        // 6. Music
         val aud = stats?.audio
         add(
             HomeTile(
@@ -306,7 +510,6 @@ fun HomeGridScreen(
                 TileIconKind.MUSIC
             ) { onOpenMedia("Music", MediaStore.Audio.Media.EXTERNAL_CONTENT_URI) }
         )
-        // 7. Videos
         val vid = stats?.videos
         add(
             HomeTile(
@@ -315,7 +518,6 @@ fun HomeGridScreen(
                 TileIconKind.VIDEOS
             ) { onOpenMedia("Videos", MediaStore.Video.Media.EXTERNAL_CONTENT_URI) }
         )
-        // 8. Documents
         val doc = stats?.documents
         add(
             HomeTile(
@@ -325,7 +527,6 @@ fun HomeGridScreen(
                 onOpenDocs
             )
         )
-        // 9. Apps
         add(
             HomeTile(
                 "Apps",
@@ -334,7 +535,6 @@ fun HomeGridScreen(
                 onOpenApps
             )
         )
-        // 10. New files (24h)
         val nw = stats?.newFiles24h
         add(
             HomeTile(
@@ -344,9 +544,7 @@ fun HomeGridScreen(
                 onOpenNewFiles
             )
         )
-        // 11. Remote (Cloud removed)
         add(HomeTile("Remote", "LAN / FTP / SMB", TileIconKind.REMOTE, onOpenRemote))
-        // 12. Access from other devices
         add(HomeTile("Access from other devices", "WiFi Share", TileIconKind.ACCESS_DEVICES, onOpenLanShare))
     }
 
@@ -355,7 +553,7 @@ fun HomeGridScreen(
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier.fillMaxSize().background(Color(0xFFF9F9FB))
     ) {
         items(tiles) { tile ->
             Column(
@@ -390,55 +588,292 @@ fun HomeGridScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DirectoryBrowserScreen(
-    dir: File,
+    state: Screen.DirBrowser,
+    searchQuery: String,
+    sortField: SortField,
+    sortAsc: Boolean,
+    showHidden: Boolean,
+    refreshTick: Int,
+    clipboard: FileClipboard?,
     connectedPeer: DiscoveredPeer?,
     connectedToken: String?,
     remotePath: String,
-    onOpenFolder: (File) -> Unit
+    onGoHome: () -> Unit,
+    onNavigateTo: (File) -> Unit,
+    onAnalyzeHere: () -> Unit,
+    onSetClipboard: (FileClipboard) -> Unit,
+    onClearClipboard: () -> Unit,
+    onRefresh: () -> Unit
 ) {
     val ctx = LocalContext.current
-    val files = remember(dir) {
-        dir.listFiles()?.sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() }) ?: emptyList()
+    var actionTarget by remember { mutableStateOf<File?>(null) }
+    var renameTarget by remember { mutableStateOf<File?>(null) }
+
+    val usedPct = remember(state.root, refreshTick) { StorageIndex.volumeUsedPercent(state.root) }
+
+    val files = remember(state.current, searchQuery, sortField, sortAsc, showHidden, refreshTick) {
+        val raw = state.current.listFiles()?.toList() ?: emptyList()
+        val filtered = raw.filter { f ->
+            (showHidden || !f.name.startsWith(".")) &&
+                (searchQuery.isBlank() || f.name.contains(searchQuery, ignoreCase = true))
+        }
+        val cmp = Comparator<File> { a, b ->
+            val dirCmp = b.isDirectory.compareTo(a.isDirectory)
+            if (dirCmp != 0) return@Comparator dirCmp
+            val base = when (sortField) {
+                SortField.NAME -> a.name.lowercase().compareTo(b.name.lowercase())
+                SortField.SIZE -> a.length().compareTo(b.length())
+                SortField.DATE -> a.lastModified().compareTo(b.lastModified())
+            }
+            if (sortAsc) base else -base
+        }
+        filtered.sortedWith(cmp)
     }
-    Column(Modifier.fillMaxSize()) {
-        Text(
-            dir.absolutePath,
-            fontSize = 11.sp,
-            color = Color(0xFF5F6368),
-            modifier = Modifier.fillMaxWidth().background(Color(0xFFECEEF2)).padding(horizontal = 12.dp, vertical = 6.dp)
-        )
-        LazyColumn(Modifier.fillMaxSize()) {
-            items(files) { f ->
-                ListItem(
-                    headlineContent = { Text(f.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = { Text(if (f.isDirectory) "Folder" else StorageIndex.formatSize(f.length()), fontSize = 12.sp) },
-                    trailingContent = {
-                        if (!f.isDirectory && connectedPeer != null && connectedToken != null) {
-                            TextButton(onClick = {
-                                thread {
-                                    try {
-                                        val mbps = LanShareEngine.uploadFileToRemote(connectedPeer.ip, connectedPeer.port, connectedToken, remotePath, f)
-                                        (ctx as? ComponentActivity)?.runOnUiThread {
-                                            Toast.makeText(ctx, "Sent ${f.name} (${String.format("%.1f", mbps)} MB/s)", Toast.LENGTH_SHORT).show()
-                                        }
-                                    } catch (e: Exception) {
-                                        (ctx as? ComponentActivity)?.runOnUiThread {
-                                            Toast.makeText(ctx, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                }
-                            }) { Text("Send") }
-                        }
-                    },
-                    modifier = Modifier.clickable {
-                        if (f.isDirectory) onOpenFolder(f)
-                    }
-                )
-                HorizontalDivider(color = Color(0xFFECEEF2))
+
+    // Build clickable breadcrumb segments relative to root
+    val breadcrumbs = remember(state.root, state.current) {
+        val list = mutableListOf<Pair<String, File>>()
+        val rootPath = state.root.absolutePath
+        val curPath = state.current.absolutePath
+        if (curPath.startsWith(rootPath) && curPath.length > rootPath.length) {
+            val rel = curPath.substring(rootPath.length).trimStart(File.separatorChar)
+            var acc = state.root
+            for (seg in rel.split(File.separatorChar)) {
+                if (seg.isNotEmpty()) {
+                    acc = File(acc, seg)
+                    list.add(seg to acc)
+                }
             }
         }
+        list
+    }
+
+    Column(Modifier.fillMaxSize().background(Color.White)) {
+        // Breadcrumb + "% USED" pill bar (matches screenshot)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.White)
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState())
+            ) {
+                Box(Modifier.clickable { onGoHome() }.padding(2.dp)) {
+                    BreadcrumbHomeIcon()
+                }
+                Text("  >  ", color = Color(0xFF9AA0A6), fontSize = 14.sp)
+                Box(Modifier.clickable { onNavigateTo(state.root) }.padding(2.dp)) {
+                    BreadcrumbDriveIcon(state.kind)
+                }
+                for ((segName, segFile) in breadcrumbs) {
+                    Text("  >  ", color = Color(0xFF9AA0A6), fontSize = 14.sp)
+                    Text(
+                        text = segName,
+                        fontSize = 13.sp,
+                        color = Color(0xFF3C4043),
+                        modifier = Modifier.clickable { onNavigateTo(segFile) }.padding(horizontal = 2.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .border(1.dp, Color(0xFF9E9E9E), RoundedCornerShape(6.dp))
+                    .clickable { onAnalyzeHere() }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                TinyPieIcon()
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    "$usedPct% USED",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFF3C4043)
+                )
+            }
+        }
+        HorizontalDivider(color = Color(0xFFE0E2E6))
+
+        LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+            items(files, key = { it.absolutePath }) { f ->
+                val countOrSize = remember(f, showHidden, refreshTick) {
+                    if (f.isDirectory) {
+                        val n = StorageIndex.countDirItems(f, showHidden)
+                        if (n == 1) "1 item" else "$n items"
+                    } else {
+                        StorageIndex.formatSize(f.length())
+                    }
+                }
+                val dateStr = remember(f) { StorageIndex.formatDate(f.lastModified()) }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .combinedClickable(
+                            onClick = {
+                                if (f.isDirectory) onNavigateTo(f)
+                                else openFileWithSystem(ctx, f)
+                            },
+                            onLongClick = { actionTarget = f }
+                        )
+                        .padding(horizontal = 14.dp, vertical = 9.dp)
+                ) {
+                    if (f.isDirectory) FolderListIcon(f.name) else FileListIcon(f.name)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = f.name,
+                            fontSize = 16.sp,
+                            color = Color(0xFF202124),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(countOrSize, fontSize = 13.sp, color = Color(0xFF70757A))
+                            Text(dateStr, fontSize = 13.sp, color = Color(0xFF70757A))
+                        }
+                    }
+                }
+                HorizontalDivider(color = Color(0xFFECEEF2), modifier = Modifier.padding(start = 72.dp))
+            }
+        }
+
+        if (clipboard != null) {
+            Surface(tonalElevation = 4.dp, color = Color(0xFFF1F3F4)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "${if (clipboard.isMove) "Move" else "Copy"}: ${clipboard.file.name}",
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontSize = 13.sp
+                    )
+                    TextButton(onClick = onClearClipboard) { Text("Cancel") }
+                    Button(onClick = {
+                        val dest = File(state.current, clipboard.file.name)
+                        thread {
+                            try {
+                                if (clipboard.isMove) {
+                                    if (!clipboard.file.renameTo(dest)) {
+                                        clipboard.file.copyRecursively(dest, overwrite = true)
+                                        clipboard.file.deleteRecursively()
+                                    }
+                                } else {
+                                    clipboard.file.copyRecursively(dest, overwrite = true)
+                                }
+                                (ctx as? ComponentActivity)?.runOnUiThread {
+                                    onClearClipboard()
+                                    onRefresh()
+                                }
+                            } catch (e: Exception) {
+                                (ctx as? ComponentActivity)?.runOnUiThread {
+                                    Toast.makeText(ctx, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }) { Text("Paste here") }
+                }
+            }
+        }
+    }
+
+    actionTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { actionTarget = null },
+            title = { Text(target.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    if (target.isDirectory) {
+                        TextButton(onClick = {
+                            actionTarget = null
+                            onNavigateTo(target)
+                        }, modifier = Modifier.fillMaxWidth()) { Text("Open folder") }
+                    } else {
+                        TextButton(onClick = {
+                            actionTarget = null
+                            openFileWithSystem(ctx, target)
+                        }, modifier = Modifier.fillMaxWidth()) { Text("Open") }
+                        TextButton(onClick = {
+                            actionTarget = null
+                            shareFileWithSystem(ctx, target)
+                        }, modifier = Modifier.fillMaxWidth()) { Text("Share") }
+                    }
+                    if (!target.isDirectory && connectedPeer != null && connectedToken != null) {
+                        TextButton(onClick = {
+                            actionTarget = null
+                            thread {
+                                try {
+                                    val mbps = LanShareEngine.uploadFileToRemote(connectedPeer.ip, connectedPeer.port, connectedToken, remotePath, target)
+                                    (ctx as? ComponentActivity)?.runOnUiThread {
+                                        Toast.makeText(ctx, "Sent to ${connectedPeer.name} (${String.format("%.1f", mbps)} MB/s)", Toast.LENGTH_SHORT).show()
+                                    }
+                                } catch (e: Exception) {
+                                    (ctx as? ComponentActivity)?.runOnUiThread {
+                                        Toast.makeText(ctx, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        }, modifier = Modifier.fillMaxWidth()) { Text("Send to ${connectedPeer.name}") }
+                    }
+                    TextButton(onClick = {
+                        onSetClipboard(FileClipboard(target, isMove = false))
+                        actionTarget = null
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Copy") }
+                    TextButton(onClick = {
+                        onSetClipboard(FileClipboard(target, isMove = true))
+                        actionTarget = null
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Move") }
+                    TextButton(onClick = {
+                        renameTarget = target
+                        actionTarget = null
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Rename") }
+                    TextButton(onClick = {
+                        actionTarget = null
+                        target.deleteRecursively()
+                        onRefresh()
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Delete", color = Color(0xFFC62828)) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { actionTarget = null }) { Text("Close") }
+            }
+        )
+    }
+
+    renameTarget?.let { target ->
+        var newName by remember(target) { mutableStateOf(target.name) }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename") },
+            text = { OutlinedTextField(value = newName, onValueChange = { newName = it }, singleLine = true) },
+            confirmButton = {
+                Button(onClick = {
+                    if (newName.isNotBlank()) {
+                        target.renameTo(File(target.parentFile, newName.trim()))
+                        onRefresh()
+                    }
+                    renameTarget = null
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -460,41 +895,59 @@ fun CategoryFoldersScreen(
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
                 items(state.groups) { grp ->
-                    ListItem(
-                        headlineContent = { Text(grp.folderName, fontWeight = FontWeight.Medium) },
-                        supportingContent = { Text("${grp.files.size} items • ${StorageIndex.formatSize(grp.totalBytes)}", fontSize = 12.sp) },
-                        modifier = Modifier.clickable { onSelectGroup(grp) }
-                    )
-                    HorizontalDivider(color = Color(0xFFECEEF2))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectGroup(grp) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        FolderListIcon(grp.folderName)
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(grp.folderName, fontSize = 16.sp, color = Color(0xFF202124))
+                            Text("${grp.files.size} items • ${StorageIndex.formatSize(grp.totalBytes)}", fontSize = 13.sp, color = Color(0xFF70757A))
+                        }
+                    }
+                    HorizontalDivider(color = Color(0xFFECEEF2), modifier = Modifier.padding(start = 72.dp))
                 }
             }
         }
     } else {
         LazyColumn(Modifier.fillMaxSize()) {
             items(sel.files) { item ->
-                ListItem(
-                    headlineContent = { Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = { Text(StorageIndex.formatSize(item.size), fontSize = 12.sp) },
-                    trailingContent = {
-                        if (connectedPeer != null && connectedToken != null) {
-                            TextButton(onClick = {
-                                thread {
-                                    try {
-                                        val mbps = LanShareEngine.uploadFileToRemote(connectedPeer.ip, connectedPeer.port, connectedToken, remotePath, File(item.path))
-                                        (ctx as? ComponentActivity)?.runOnUiThread {
-                                            Toast.makeText(ctx, "Sent ${item.name} (${String.format("%.1f", mbps)} MB/s)", Toast.LENGTH_SHORT).show()
-                                        }
-                                    } catch (e: Exception) {
-                                        (ctx as? ComponentActivity)?.runOnUiThread {
-                                            Toast.makeText(ctx, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
-                                        }
+                val f = File(item.path)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { openFileWithSystem(ctx, f) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    FileListIcon(item.name)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(item.name, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(StorageIndex.formatSize(item.size), fontSize = 12.sp, color = Color(0xFF70757A))
+                    }
+                    if (connectedPeer != null && connectedToken != null) {
+                        TextButton(onClick = {
+                            thread {
+                                try {
+                                    val mbps = LanShareEngine.uploadFileToRemote(connectedPeer.ip, connectedPeer.port, connectedToken, remotePath, f)
+                                    (ctx as? ComponentActivity)?.runOnUiThread {
+                                        Toast.makeText(ctx, "Sent (${String.format("%.1f", mbps)} MB/s)", Toast.LENGTH_SHORT).show()
+                                    }
+                                } catch (e: Exception) {
+                                    (ctx as? ComponentActivity)?.runOnUiThread {
+                                        Toast.makeText(ctx, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
                                     }
                                 }
-                            }) { Text("Send") }
-                        }
+                            }
+                        }) { Text("Send") }
                     }
-                )
-                HorizontalDivider(color = Color(0xFFECEEF2))
+                }
+                HorizontalDivider(color = Color(0xFFECEEF2), modifier = Modifier.padding(start = 72.dp))
             }
         }
     }
@@ -579,51 +1032,94 @@ fun NewFiles24hScreen(connectedPeer: DiscoveredPeer?, connectedToken: String?, r
     } else {
         LazyColumn(Modifier.fillMaxSize()) {
             items(items) { item ->
-                ListItem(
-                    headlineContent = { Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = { Text("${item.folderName} • ${StorageIndex.formatSize(item.size)}", fontSize = 12.sp) },
-                    trailingContent = {
-                        if (connectedPeer != null && connectedToken != null) {
-                            TextButton(onClick = {
-                                thread {
-                                    try {
-                                        val mbps = LanShareEngine.uploadFileToRemote(connectedPeer.ip, connectedPeer.port, connectedToken, remotePath, File(item.path))
-                                        (ctx as? ComponentActivity)?.runOnUiThread {
-                                            Toast.makeText(ctx, "Sent (${String.format("%.1f", mbps)} MB/s)", Toast.LENGTH_SHORT).show()
-                                        }
-                                    } catch (_: Exception) {}
-                                }
-                            }) { Text("Send") }
-                        }
+                val f = File(item.path)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { openFileWithSystem(ctx, f) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    FileListIcon(item.name)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(item.name, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${item.folderName} • ${StorageIndex.formatSize(item.size)}", fontSize = 12.sp, color = Color(0xFF70757A))
                     }
-                )
-                HorizontalDivider(color = Color(0xFFECEEF2))
+                    if (connectedPeer != null && connectedToken != null) {
+                        TextButton(onClick = {
+                            thread {
+                                try {
+                                    val mbps = LanShareEngine.uploadFileToRemote(connectedPeer.ip, connectedPeer.port, connectedToken, remotePath, f)
+                                    (ctx as? ComponentActivity)?.runOnUiThread {
+                                        Toast.makeText(ctx, "Sent (${String.format("%.1f", mbps)} MB/s)", Toast.LENGTH_SHORT).show()
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                        }) { Text("Send") }
+                    }
+                }
+                HorizontalDivider(color = Color(0xFFECEEF2), modifier = Modifier.padding(start = 72.dp))
             }
         }
     }
 }
 
 @Composable
-fun AnalyzerScreen() {
-    var folders by remember { mutableStateOf<List<Pair<String, Long>>>(emptyList()) }
-    LaunchedEffect(Unit) {
+fun AnalyzerScreen(targetDir: File, onDrillDown: (File) -> Unit) {
+    val ctx = LocalContext.current
+    var entries by remember { mutableStateOf<List<AnalyzedEntry>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+
+    LaunchedEffect(targetDir) {
+        loading = true
         thread {
-            val analyzed = StorageIndex.analyzeFolderSizes(Environment.getExternalStorageDirectory())
-            folders = analyzed
+            val analyzed = StorageIndex.analyzeFolderSizes(targetDir)
+            (ctx as? ComponentActivity)?.runOnUiThread {
+                entries = analyzed
+                loading = false
+            }
         }
     }
-    val total = remember(folders) { folders.sumOf { it.second }.coerceAtLeast(1L) }
-    LazyColumn(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { Text("Folder Usage (Main Storage)", fontWeight = FontWeight.Bold) }
-        items(folders) { (name, sz) ->
-            val pct = (sz.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-            Column(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(name, fontWeight = FontWeight.Medium)
-                    Text(StorageIndex.formatSize(sz), color = Color(0xFF5F6368), fontSize = 13.sp)
+    val total = remember(entries) { entries.sumOf { it.sizeBytes }.coerceAtLeast(1L) }
+
+    if (loading) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+    } else {
+        LazyColumn(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item {
+                Text(
+                    "${targetDir.absolutePath} • Total: ${StorageIndex.formatSize(total)}",
+                    fontSize = 12.sp,
+                    color = Color(0xFF5F6368)
+                )
+            }
+            items(entries) { item ->
+                val pct = (item.sizeBytes.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                val pctInt = (pct * 100).toInt()
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (item.isDir) onDrillDown(item.file)
+                            else openFileWithSystem(ctx, item.file)
+                        }
+                ) {
+                    if (item.isDir) FolderListIcon(item.name) else FileListIcon(item.name)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(item.name, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            Spacer(Modifier.width(8.dp))
+                            Text("${StorageIndex.formatSize(item.sizeBytes)} ($pctInt%)", color = Color(0xFF5F6368), fontSize = 13.sp)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth().height(6.dp))
+                    }
                 }
-                Spacer(Modifier.height(4.dp))
-                LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth().height(6.dp))
             }
         }
     }
