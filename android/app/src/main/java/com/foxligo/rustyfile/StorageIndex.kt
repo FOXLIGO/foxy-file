@@ -9,10 +9,16 @@ import android.os.Environment
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.provider.MediaStore
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 enum class StorageKind { INTERNAL, SD_CARD, USB_DRIVE }
 
@@ -59,6 +65,15 @@ data class AnalyzedEntry(
     val name: String,
     val isDir: Boolean,
     val sizeBytes: Long
+)
+
+data class FilePropertiesInfo(
+    val title: String,
+    val fileCount: Int,
+    val folderCount: Int,
+    val totalBytes: Long,
+    val location: String,
+    val modifiedMs: Long
 )
 
 data class HomeStats(
@@ -409,5 +424,60 @@ object StorageIndex {
             sum += if (child.isFile) child.length() else quickDirSize(child, depth + 1)
         }
         return sum
+    }
+
+    fun computeProperties(files: List<File>): FilePropertiesInfo {
+        var fileCount = 0
+        var folderCount = 0
+        var totalBytes = 0L
+        var latestMod = 0L
+
+        fun walk(f: File, depth: Int) {
+            if (f.lastModified() > latestMod) latestMod = f.lastModified()
+            if (f.isFile) {
+                fileCount++
+                totalBytes += f.length()
+            } else if (f.isDirectory) {
+                folderCount++
+                if (depth < 8) {
+                    f.listFiles()?.forEach { walk(it, depth + 1) }
+                }
+            }
+        }
+        for (f in files) walk(f, 0)
+        val title = if (files.size == 1) files[0].name else "${files.size} items selected"
+        val loc = if (files.size == 1) files[0].absolutePath else (files.firstOrNull()?.parentFile?.absolutePath ?: "")
+        return FilePropertiesInfo(title, fileCount, folderCount, totalBytes, loc, latestMod)
+    }
+
+    fun compressToZip(sources: List<File>, destZip: File) {
+        val buf = ByteArray(256 * 1024)
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(destZip), 256 * 1024)).use { zos ->
+            fun addEntry(file: File, basePath: String) {
+                val entryName = if (basePath.isEmpty()) file.name else "$basePath/${file.name}"
+                if (file.isDirectory) {
+                    val children = file.listFiles()
+                    if (children.isNullOrEmpty()) {
+                        zos.putNextEntry(ZipEntry("$entryName/"))
+                        zos.closeEntry()
+                    } else {
+                        for (c in children) addEntry(c, entryName)
+                    }
+                } else if (file.isFile) {
+                    zos.putNextEntry(ZipEntry(entryName))
+                    BufferedInputStream(FileInputStream(file), 256 * 1024).use { fis ->
+                        while (true) {
+                            val n = fis.read(buf)
+                            if (n <= 0) break
+                            zos.write(buf, 0, n)
+                        }
+                    }
+                    zos.closeEntry()
+                }
+            }
+            for (src in sources) {
+                addEntry(src, "")
+            }
+        }
     }
 }

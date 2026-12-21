@@ -293,3 +293,98 @@ fun SortSlidersIcon() {
         }
     }
 }
+
+@Composable
+fun SelectAllIcon() {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        // Outer dashed square + solid inner square
+        drawRoundRect(
+            Color.White,
+            Offset(w * 0.14f, h * 0.14f),
+            Size(w * 0.72f, h * 0.72f),
+            CornerRadius(2f, 2f),
+            style = Stroke(width = 3f, pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(6f, 5f), 0f))
+        )
+        drawRect(Color.White, Offset(w * 0.32f, h * 0.32f), Size(w * 0.36f, h * 0.36f))
+    }
+}
+
+@Composable
+fun RangeSelectIcon() {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        drawRoundRect(
+            Color.White.copy(alpha = 0.7f),
+            Offset(w * 0.14f, h * 0.14f),
+            Size(w * 0.72f, h * 0.72f),
+            CornerRadius(2f, 2f),
+            style = Stroke(width = 2.8f, pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(6f, 5f), 0f))
+        )
+        // <-> arrow inside
+        drawLine(Color.White, Offset(w * 0.28f, h * 0.5f), Offset(w * 0.72f, h * 0.5f), strokeWidth = 3f)
+        drawLine(Color.White, Offset(w * 0.38f, h * 0.38f), Offset(w * 0.26f, h * 0.5f), strokeWidth = 3f)
+        drawLine(Color.White, Offset(w * 0.38f, h * 0.62f), Offset(w * 0.26f, h * 0.5f), strokeWidth = 3f)
+        drawLine(Color.White, Offset(w * 0.62f, h * 0.38f), Offset(w * 0.74f, h * 0.5f), strokeWidth = 3f)
+        drawLine(Color.White, Offset(w * 0.62f, h * 0.62f), Offset(w * 0.74f, h * 0.5f), strokeWidth = 3f)
+    }
+}
+
+@Composable
+fun ActionCopyIcon() {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        drawRoundRect(Color.White, Offset(w * 0.16f, h * 0.12f), Size(w * 0.48f, h * 0.62f), CornerRadius(4f, 4f), style = Stroke(width = 3f))
+        drawRoundRect(Color.White, Offset(w * 0.36f, h * 0.26f), Size(w * 0.48f, h * 0.62f), CornerRadius(4f, 4f), style = Stroke(width = 3f))
+    }
+}
+
+@Composable
+fun ActionMoveIcon() {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        drawRoundRect(Color.White, Offset(w * 0.12f, h * 0.24f), Size(w * 0.76f, h * 0.58f), CornerRadius(4f, 4f), style = Stroke(width = 3f))
+        drawLine(Color.White, Offset(w * 0.32f, h * 0.53f), Offset(w * 0.66f, h * 0.53f), strokeWidth = 3f, cap = StrokeCap.Round)
+        drawLine(Color.White, Offset(w * 0.54f, h * 0.41f), Offset(w * 0.67f, h * 0.53f), strokeWidth = 3f, cap = StrokeCap.Round)
+        drawLine(Color.White, Offset(w * 0.54f, h * 0.65f), Offset(w * 0.67f, h * 0.53f), strokeWidth = 3f, cap = StrokeCap.Round)
+    }
+}
+
+@Composable
+fun ActionRenameIcon() {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        // Crisp "I-beam / T" cursor icon matching screenshot
+        drawLine(Color.White, Offset(w * 0.28f, h * 0.18f), Offset(w * 0.72f, h * 0.18f), strokeWidth = 3.5f, cap = StrokeCap.Round)
+        drawLine(Color.White, Offset(w * 0.50f, h * 0.18f), Offset(w * 0.50f, h * 0.82f), strokeWidth = 3.5f, cap = StrokeCap.Round)
+        drawLine(Color.White, Offset(w * 0.28f, h * 0.82f), Offset(w * 0.72f, h * 0.82f), strokeWidth = 3.5f, cap = StrokeCap.Round)
+    }
+}
+
+@Composable
+fun MenuCompressIcon() {
+    Canvas(modifier = Modifier.size(20.dp)) {
+        val w = size.width
+        val h = size.height
+        drawRoundRect(Color.White, Offset(w * 0.16f, h * 0.16f), Size(w * 0.68f, h * 0.68f), CornerRadius(4f, 4f), style = Stroke(width = 3f))
+        drawLine(Color.White, Offset(w * 0.50f, h * 0.30f), Offset(w * 0.50f, h * 0.64f), strokeWidth = 3f, cap = StrokeCap.Round)
+        drawLine(Color.White, Offset(w * 0.36f, h * 0.52f), Offset(w * 0.50f, h * 0.66f), strokeWidth = 3f, cap = StrokeCap.Round)
+        drawLine(Color.White, Offset(w * 0.64f, h * 0.52f), Offset(w * 0.50f, h * 0.66f), strokeWidth = 3f, cap = StrokeCap.Round)
+    }
+}
+
+@Composable
+fun MenuPropertiesIcon() {
+    Canvas(modifier = Modifier.size(20.dp)) {
+        val w = size.width
+        val h = size.height
+        drawCircle(Color.White, radius = w * 0.38f, center = Offset(w * 0.5f, h * 0.5f), style = Stroke(width = 3f))
+        drawCircle(Color.White, radius = w * 0.055f, center = Offset(w * 0.5f, h * 0.34f))
+        drawLine(Color.White, Offset(w * 0.50f, h * 0.46f), Offset(w * 0.50f, h * 0.70f), strokeWidth = 3.5f, cap = StrokeCap.Round)
+    }
+}

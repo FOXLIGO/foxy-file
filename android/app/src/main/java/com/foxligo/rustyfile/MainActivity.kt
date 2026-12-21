@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
@@ -52,7 +53,7 @@ import kotlin.concurrent.thread
 enum class SortField { NAME, SIZE, DATE }
 
 data class FileClipboard(
-    val file: File,
+    val files: List<File>,
     val isMove: Boolean
 )
 
@@ -78,6 +79,9 @@ data class HomeTile(
     val icon: TileIconKind,
     val onClick: () -> Unit
 )
+
+private val SelectionBarTeal = Color(0xFF004D61)
+private val SelectedRowTeal = Color(0xFF64B5AC)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -112,22 +116,6 @@ fun openFileWithSystem(ctx: Context, file: File) {
     }
 }
 
-fun shareFileWithSystem(ctx: Context, file: File) {
-    try {
-        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
-        val ext = file.extension.lowercase()
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = mime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        ctx.startActivity(Intent.createChooser(intent, "Share ${file.name}"))
-    } catch (e: Exception) {
-        Toast.makeText(ctx, "Share failed: ${e.message}", Toast.LENGTH_SHORT).show()
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FoxyFileApp() {
@@ -148,6 +136,15 @@ fun FoxyFileApp() {
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var clipboard by remember { mutableStateOf<FileClipboard?>(null) }
 
+    // Multi-select state across DirBrowser, Images, Music, Videos, Documents, New files
+    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var visibleSelectablePaths by remember { mutableStateOf<List<String>>(emptyList()) }
+    var showSelectionMore by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<File?>(null) }
+    var compressTargets by remember { mutableStateOf<List<File>?>(null) }
+    var propertiesInfo by remember { mutableStateOf<FilePropertiesInfo?>(null) }
+
     // Connected LAN peer session
     var activePeer by remember { mutableStateOf<DiscoveredPeer?>(null) }
     var activeToken by remember { mutableStateOf<String?>(null) }
@@ -166,7 +163,21 @@ fun FoxyFileApp() {
         }
     }
 
-    BackHandler(enabled = screen != Screen.Home) {
+    val isSelecting = selectedPaths.isNotEmpty()
+
+    fun toggleSelect(path: String) {
+        selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+    }
+
+    fun startSelect(path: String) {
+        selectedPaths = selectedPaths + path
+    }
+
+    BackHandler(enabled = isSelecting || screen != Screen.Home) {
+        if (isSelecting) {
+            selectedPaths = emptySet()
+            return@BackHandler
+        }
         showSearch = false
         searchQuery = ""
         screen = when (val s = screen) {
@@ -195,139 +206,264 @@ fun FoxyFileApp() {
     Scaffold(
         containerColor = Color.White,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color(0xFF1F1F1F),
-                    titleContentColor = Color.White,
-                    navigationIconContentColor = Color.White,
-                    actionIconContentColor = Color.White
-                ),
-                navigationIcon = {
-                    if (screen == Screen.Home) {
-                        IconButton(onClick = { refreshTick++ }) {
-                            Icon(Icons.Default.Menu, contentDescription = "Menu")
+            if (isSelecting) {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = SelectionBarTeal,
+                        titleContentColor = Color.White,
+                        navigationIconContentColor = Color.White,
+                        actionIconContentColor = Color.White
+                    ),
+                    navigationIcon = {
+                        IconButton(onClick = { selectedPaths = emptySet() }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear selection")
                         }
-                    } else {
+                    },
+                    title = {
+                        Text(
+                            "${selectedPaths.size}/${visibleSelectablePaths.size.coerceAtLeast(selectedPaths.size)}",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    },
+                    actions = {
                         IconButton(onClick = {
-                            showSearch = false
-                            searchQuery = ""
-                            screen = when (val s = screen) {
-                                is Screen.DirBrowser -> if (s.current.absolutePath != s.root.absolutePath) s.copy(current = s.current.parentFile ?: s.root) else Screen.Home
-                                is Screen.CategoryFolders -> if (s.selected != null) s.copy(selected = null) else Screen.Home
-                                else -> Screen.Home
+                            selectedPaths = if (selectedPaths.size >= visibleSelectablePaths.size && visibleSelectablePaths.isNotEmpty()) {
+                                emptySet()
+                            } else {
+                                visibleSelectablePaths.toSet()
                             }
                         }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                            SelectAllIcon()
                         }
-                    }
-                },
-                title = {
-                    if (showSearch && screen is Screen.DirBrowser) {
-                        TextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            placeholder = { Text("Search folder...", color = Color(0xFFB0B0B0)) },
-                            singleLine = true,
-                            colors = TextFieldDefaults.colors(
-                                focusedContainerColor = Color.Transparent,
-                                unfocusedContainerColor = Color.Transparent,
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                cursorColor = Color.White,
-                                focusedIndicatorColor = Color.Transparent,
-                                unfocusedIndicatorColor = Color.Transparent
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    } else {
-                        Text(headerTitle, fontSize = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                },
-                actions = {
-                    if (needsAllFiles) {
-                        TextButton(onClick = {
-                            val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${ctx.packageName}"))
-                            ctx.startActivity(i)
-                        }) { Text("Allow", color = Color(0xFFFFC107)) }
-                    }
-                    if (screen is Screen.DirBrowser) {
                         IconButton(onClick = {
-                            showSearch = !showSearch
-                            if (!showSearch) searchQuery = ""
+                            val indices = visibleSelectablePaths.mapIndexedNotNull { idx, p -> if (p in selectedPaths) idx else null }
+                            if (indices.size >= 2) {
+                                val minI = indices.first()
+                                val maxI = indices.last()
+                                selectedPaths = selectedPaths + visibleSelectablePaths.subList(minI, maxI + 1)
+                            } else {
+                                selectedPaths = visibleSelectablePaths.filter { it !in selectedPaths }.toSet()
+                            }
                         }) {
-                            Icon(if (showSearch) Icons.Default.Close else Icons.Default.Search, contentDescription = "Search")
+                            RangeSelectIcon()
                         }
-                        IconButton(onClick = { showSortDialog = true }) {
-                            SortSlidersIcon()
+                    }
+                )
+            } else {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = Color(0xFF1F1F1F),
+                        titleContentColor = Color.White,
+                        navigationIconContentColor = Color.White,
+                        actionIconContentColor = Color.White
+                    ),
+                    navigationIcon = {
+                        if (screen == Screen.Home) {
+                            IconButton(onClick = { refreshTick++ }) {
+                                Icon(Icons.Default.Menu, contentDescription = "Menu")
+                            }
+                        } else {
+                            IconButton(onClick = {
+                                showSearch = false
+                                searchQuery = ""
+                                selectedPaths = emptySet()
+                                screen = when (val s = screen) {
+                                    is Screen.DirBrowser -> if (s.current.absolutePath != s.root.absolutePath) s.copy(current = s.current.parentFile ?: s.root) else Screen.Home
+                                    is Screen.CategoryFolders -> if (s.selected != null) s.copy(selected = null) else Screen.Home
+                                    else -> Screen.Home
+                                }
+                            }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                            }
+                        }
+                    },
+                    title = {
+                        if (showSearch && screen is Screen.DirBrowser) {
+                            TextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = { Text("Search folder...", color = Color(0xFFB0B0B0)) },
+                                singleLine = true,
+                                colors = TextFieldDefaults.colors(
+                                    focusedContainerColor = Color.Transparent,
+                                    unfocusedContainerColor = Color.Transparent,
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    cursorColor = Color.White,
+                                    focusedIndicatorColor = Color.Transparent,
+                                    unfocusedIndicatorColor = Color.Transparent
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            Text(headerTitle, fontSize = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    },
+                    actions = {
+                        if (needsAllFiles) {
+                            TextButton(onClick = {
+                                val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${ctx.packageName}"))
+                                ctx.startActivity(i)
+                            }) { Text("Allow", color = Color(0xFFFFC107)) }
+                        }
+                        if (screen is Screen.DirBrowser) {
+                            IconButton(onClick = {
+                                showSearch = !showSearch
+                                if (!showSearch) searchQuery = ""
+                            }) {
+                                Icon(if (showSearch) Icons.Default.Close else Icons.Default.Search, contentDescription = "Search")
+                            }
+                            IconButton(onClick = { showSortDialog = true }) {
+                                SortSlidersIcon()
+                            }
+                            Box {
+                                IconButton(onClick = { showOverflowMenu = true }) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "More")
+                                }
+                                DropdownMenu(expanded = showOverflowMenu, onDismissRequest = { showOverflowMenu = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("Analyze (by size)") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            val s = screen as? Screen.DirBrowser ?: return@DropdownMenuItem
+                                            val label = if (s.current.absolutePath == s.root.absolutePath) s.title else s.current.name
+                                            screen = Screen.Analyzer(s.current, label)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("New folder") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showNewFolderDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Refresh") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            refreshTick++
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+        },
+        bottomBar = {
+            if (isSelecting) {
+                Surface(color = SelectionBarTeal, modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SelectionBottomButton(label = "Copy", icon = { ActionCopyIcon() }) {
+                            val files = selectedPaths.map { File(it) }
+                            clipboard = FileClipboard(files, isMove = false)
+                            selectedPaths = emptySet()
+                            Toast.makeText(ctx, "${files.size} item(s) copied", Toast.LENGTH_SHORT).show()
+                        }
+                        SelectionBottomButton(label = "Move", icon = { ActionMoveIcon() }) {
+                            val files = selectedPaths.map { File(it) }
+                            clipboard = FileClipboard(files, isMove = true)
+                            selectedPaths = emptySet()
+                            Toast.makeText(ctx, "${files.size} item(s) ready to move", Toast.LENGTH_SHORT).show()
+                        }
+                        SelectionBottomButton(label = "Rename", icon = { ActionRenameIcon() }) {
+                            if (selectedPaths.size == 1) {
+                                renameTarget = File(selectedPaths.first())
+                            } else {
+                                Toast.makeText(ctx, "Select 1 item to rename", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        SelectionBottomButton(label = "Delete", icon = {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color.White, modifier = Modifier.size(22.dp))
+                        }) {
+                            showDeleteConfirm = true
                         }
                         Box {
-                            IconButton(onClick = { showOverflowMenu = true }) {
-                                Icon(Icons.Default.MoreVert, contentDescription = "More")
+                            SelectionBottomButton(label = "More", icon = {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More", tint = Color.White, modifier = Modifier.size(22.dp))
+                            }) {
+                                showSelectionMore = true
                             }
-                            DropdownMenu(expanded = showOverflowMenu, onDismissRequest = { showOverflowMenu = false }) {
+                            DropdownMenu(
+                                expanded = showSelectionMore,
+                                onDismissRequest = { showSelectionMore = false },
+                                modifier = Modifier.background(Color(0xFF2B2B2B))
+                            ) {
                                 DropdownMenuItem(
-                                    text = { Text("Analyze (by size)") },
+                                    leadingIcon = { MenuCompressIcon() },
+                                    text = { Text("Compress", color = Color.White, fontSize = 15.sp) },
                                     onClick = {
-                                        showOverflowMenu = false
-                                        val s = screen as? Screen.DirBrowser ?: return@DropdownMenuItem
-                                        val label = if (s.current.absolutePath == s.root.absolutePath) s.title else s.current.name
-                                        screen = Screen.Analyzer(s.current, label)
+                                        showSelectionMore = false
+                                        compressTargets = selectedPaths.map { File(it) }
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("New folder") },
+                                    leadingIcon = { MenuPropertiesIcon() },
+                                    text = { Text("Properties", color = Color.White, fontSize = 15.sp) },
                                     onClick = {
-                                        showOverflowMenu = false
-                                        showNewFolderDialog = true
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Refresh") },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        refreshTick++
+                                        showSelectionMore = false
+                                        val files = selectedPaths.map { File(it) }
+                                        thread {
+                                            val info = StorageIndex.computeProperties(files)
+                                            (ctx as? ComponentActivity)?.runOnUiThread { propertiesInfo = info }
+                                        }
                                     }
                                 )
                             }
                         }
                     }
                 }
-            )
+            }
         }
     ) { pad ->
         Box(Modifier.padding(pad).fillMaxSize()) {
             when (val s = screen) {
-                Screen.Home -> HomeGridScreen(
-                    stats = homeStats,
-                    onOpenDir = { title, dir, kind ->
-                        showSearch = false
-                        searchQuery = ""
-                        screen = Screen.DirBrowser(title, dir, kind)
-                    },
-                    onOpenMedia = { title, uri ->
-                        thread {
-                            val groups = StorageIndex.queryFolderGroups(ctx, uri)
-                            (ctx as? ComponentActivity)?.runOnUiThread {
-                                screen = Screen.CategoryFolders(title, groups)
+                Screen.Home -> {
+                    LaunchedEffect(Unit) { visibleSelectablePaths = emptyList() }
+                    HomeGridScreen(
+                        stats = homeStats,
+                        onOpenDir = { title, dir, kind ->
+                            showSearch = false
+                            searchQuery = ""
+                            selectedPaths = emptySet()
+                            screen = Screen.DirBrowser(title, dir, kind)
+                        },
+                        onOpenMedia = { title, uri ->
+                            selectedPaths = emptySet()
+                            thread {
+                                val groups = StorageIndex.queryFolderGroups(ctx, uri)
+                                (ctx as? ComponentActivity)?.runOnUiThread {
+                                    screen = Screen.CategoryFolders(title, groups)
+                                }
                             }
-                        }
-                    },
-                    onOpenDocs = {
-                        thread {
-                            val groups = StorageIndex.queryDocumentGroups(ctx)
-                            (ctx as? ComponentActivity)?.runOnUiThread {
-                                screen = Screen.CategoryFolders("Documents", groups)
+                        },
+                        onOpenDocs = {
+                            selectedPaths = emptySet()
+                            thread {
+                                val groups = StorageIndex.queryDocumentGroups(ctx)
+                                (ctx as? ComponentActivity)?.runOnUiThread {
+                                    screen = Screen.CategoryFolders("Documents", groups)
+                                }
                             }
-                        }
-                    },
-                    onOpenApps = { screen = Screen.Apps },
-                    onOpenNewFiles = { screen = Screen.NewFiles },
-                    onOpenAnalyzer = {
-                        screen = Screen.Analyzer(Environment.getExternalStorageDirectory(), "Main storage")
-                    },
-                    onOpenRemote = { screen = Screen.Remote },
-                    onOpenLanShare = { screen = Screen.LanShare }
-                )
+                        },
+                        onOpenApps = { screen = Screen.Apps },
+                        onOpenNewFiles = {
+                            selectedPaths = emptySet()
+                            screen = Screen.NewFiles
+                        },
+                        onOpenAnalyzer = {
+                            screen = Screen.Analyzer(Environment.getExternalStorageDirectory(), "Main storage")
+                        },
+                        onOpenRemote = { screen = Screen.Remote },
+                        onOpenLanShare = { screen = Screen.LanShare }
+                    )
+                }
                 is Screen.DirBrowser -> DirectoryBrowserScreen(
                     state = s,
                     searchQuery = searchQuery,
@@ -336,28 +472,52 @@ fun FoxyFileApp() {
                     showHidden = showHidden,
                     refreshTick = refreshTick,
                     clipboard = clipboard,
-                    connectedPeer = activePeer,
-                    connectedToken = activeToken,
-                    remotePath = remotePath,
-                    onGoHome = { screen = Screen.Home },
-                    onNavigateTo = { next -> screen = s.copy(current = next) },
+                    selectedPaths = selectedPaths,
+                    onUpdateVisiblePaths = { visibleSelectablePaths = it },
+                    onStartSelect = ::startSelect,
+                    onToggleSelect = ::toggleSelect,
+                    onGoHome = {
+                        selectedPaths = emptySet()
+                        screen = Screen.Home
+                    },
+                    onNavigateTo = { next ->
+                        selectedPaths = emptySet()
+                        screen = s.copy(current = next)
+                    },
                     onAnalyzeHere = {
+                        selectedPaths = emptySet()
                         val label = if (s.current.absolutePath == s.root.absolutePath) s.title else s.current.name
                         screen = Screen.Analyzer(s.current, label)
                     },
-                    onSetClipboard = { cb -> clipboard = cb },
                     onClearClipboard = { clipboard = null },
                     onRefresh = { refreshTick++ }
                 )
                 is Screen.CategoryFolders -> CategoryFoldersScreen(
                     state = s,
+                    refreshTick = refreshTick,
+                    selectedPaths = selectedPaths,
+                    onUpdateVisiblePaths = { visibleSelectablePaths = it },
+                    onStartSelect = ::startSelect,
+                    onToggleSelect = ::toggleSelect,
                     connectedPeer = activePeer,
                     connectedToken = activeToken,
                     remotePath = remotePath,
-                    onSelectGroup = { grp -> screen = s.copy(selected = grp) }
+                    onSelectGroup = { grp ->
+                        selectedPaths = emptySet()
+                        screen = s.copy(selected = grp)
+                    }
                 )
                 Screen.Apps -> AppsScreen()
-                Screen.NewFiles -> NewFiles24hScreen(activePeer, activeToken, remotePath)
+                Screen.NewFiles -> NewFiles24hScreen(
+                    refreshTick = refreshTick,
+                    selectedPaths = selectedPaths,
+                    onUpdateVisiblePaths = { visibleSelectablePaths = it },
+                    onStartSelect = ::startSelect,
+                    onToggleSelect = ::toggleSelect,
+                    connectedPeer = activePeer,
+                    connectedToken = activeToken,
+                    remotePath = remotePath
+                )
                 is Screen.Analyzer -> AnalyzerScreen(
                     targetDir = s.target,
                     onDrillDown = { sub -> screen = Screen.Analyzer(sub, sub.name) }
@@ -395,6 +555,117 @@ fun FoxyFileApp() {
                 )
             }
         }
+    }
+
+    if (showDeleteConfirm && selectedPaths.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("Delete") },
+            text = { Text("Delete ${selectedPaths.size} selected item(s)?") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                    onClick = {
+                        val targets = selectedPaths.map { File(it) }
+                        showDeleteConfirm = false
+                        selectedPaths = emptySet()
+                        thread {
+                            for (f in targets) f.deleteRecursively()
+                            (ctx as? ComponentActivity)?.runOnUiThread { refreshTick++ }
+                        }
+                    }
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    renameTarget?.let { target ->
+        var newName by remember(target) { mutableStateOf(target.name) }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename") },
+            text = { OutlinedTextField(value = newName, onValueChange = { newName = it }, singleLine = true) },
+            confirmButton = {
+                Button(onClick = {
+                    if (newName.isNotBlank()) {
+                        target.renameTo(File(target.parentFile, newName.trim()))
+                        selectedPaths = emptySet()
+                        refreshTick++
+                    }
+                    renameTarget = null
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    compressTargets?.let { targets ->
+        val defaultZip = if (targets.size == 1) "${targets[0].name}.zip" else "Archive.zip"
+        var zipName by remember(targets) { mutableStateOf(defaultZip) }
+        AlertDialog(
+            onDismissRequest = { compressTargets = null },
+            title = { Text("Compress to ZIP") },
+            text = {
+                OutlinedTextField(
+                    value = zipName,
+                    onValueChange = { zipName = it },
+                    label = { Text("Archive name") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val outDir = (screen as? Screen.DirBrowser)?.current ?: targets.firstOrNull()?.parentFile ?: Environment.getExternalStorageDirectory()
+                    val cleanName = zipName.trim().let { if (it.endsWith(".zip", true)) it else "$it.zip" }
+                    val destZip = File(outDir, cleanName)
+                    compressTargets = null
+                    selectedPaths = emptySet()
+                    Toast.makeText(ctx, "Compressing...", Toast.LENGTH_SHORT).show()
+                    thread {
+                        try {
+                            StorageIndex.compressToZip(targets, destZip)
+                            (ctx as? ComponentActivity)?.runOnUiThread {
+                                refreshTick++
+                                Toast.makeText(ctx, "Created ${destZip.name}", Toast.LENGTH_SHORT).show()
+                            }
+                        } catch (e: Exception) {
+                            (ctx as? ComponentActivity)?.runOnUiThread {
+                                Toast.makeText(ctx, "Compress error: ${e.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }) { Text("Compress") }
+            },
+            dismissButton = {
+                TextButton(onClick = { compressTargets = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    propertiesInfo?.let { info ->
+        AlertDialog(
+            onDismissRequest = { propertiesInfo = null },
+            title = { Text("Properties", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Name: ${info.title}")
+                    Text("Contains: ${info.fileCount} files, ${info.folderCount} folders")
+                    Text("Size: ${StorageIndex.formatSize(info.totalBytes)} (${info.totalBytes} B)")
+                    Text("Location: ${info.location}", fontSize = 12.sp, color = Color(0xFF5F6368))
+                    if (info.modifiedMs > 0) {
+                        Text("Modified: ${StorageIndex.formatDate(info.modifiedMs)}")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { propertiesInfo = null }) { Text("OK") }
+            }
+        )
     }
 
     if (showSortDialog) {
@@ -454,6 +725,20 @@ fun FoxyFileApp() {
                 TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancel") }
             }
         )
+    }
+}
+
+@Composable
+fun SelectionBottomButton(label: String, icon: @Composable () -> Unit, onClick: () -> Unit) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+    ) {
+        icon()
+        Spacer(Modifier.height(3.dp))
+        Text(label, color = Color.White, fontSize = 11.sp)
     }
 }
 
@@ -598,20 +883,17 @@ fun DirectoryBrowserScreen(
     showHidden: Boolean,
     refreshTick: Int,
     clipboard: FileClipboard?,
-    connectedPeer: DiscoveredPeer?,
-    connectedToken: String?,
-    remotePath: String,
+    selectedPaths: Set<String>,
+    onUpdateVisiblePaths: (List<String>) -> Unit,
+    onStartSelect: (String) -> Unit,
+    onToggleSelect: (String) -> Unit,
     onGoHome: () -> Unit,
     onNavigateTo: (File) -> Unit,
     onAnalyzeHere: () -> Unit,
-    onSetClipboard: (FileClipboard) -> Unit,
     onClearClipboard: () -> Unit,
     onRefresh: () -> Unit
 ) {
     val ctx = LocalContext.current
-    var actionTarget by remember { mutableStateOf<File?>(null) }
-    var renameTarget by remember { mutableStateOf<File?>(null) }
-
     val usedPct = remember(state.root, refreshTick) { StorageIndex.volumeUsedPercent(state.root) }
 
     val files = remember(state.current, searchQuery, sortField, sortAsc, showHidden, refreshTick) {
@@ -633,7 +915,10 @@ fun DirectoryBrowserScreen(
         filtered.sortedWith(cmp)
     }
 
-    // Build clickable breadcrumb segments relative to root
+    LaunchedEffect(files) {
+        onUpdateVisiblePaths(files.map { it.absolutePath })
+    }
+
     val breadcrumbs = remember(state.root, state.current) {
         val list = mutableListOf<Pair<String, File>>()
         val rootPath = state.root.absolutePath
@@ -651,8 +936,9 @@ fun DirectoryBrowserScreen(
         list
     }
 
+    val isSelecting = selectedPaths.isNotEmpty()
+
     Column(Modifier.fillMaxSize().background(Color.White)) {
-        // Breadcrumb + "% USED" pill bar (matches screenshot)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
@@ -706,6 +992,7 @@ fun DirectoryBrowserScreen(
 
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             items(files, key = { it.absolutePath }) { f ->
+                val isSelected = f.absolutePath in selectedPaths
                 val countOrSize = remember(f, showHidden, refreshTick) {
                     if (f.isDirectory) {
                         val n = StorageIndex.countDirItems(f, showHidden)
@@ -720,12 +1007,17 @@ fun DirectoryBrowserScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .background(if (isSelected) SelectedRowTeal else Color.White)
                         .combinedClickable(
                             onClick = {
-                                if (f.isDirectory) onNavigateTo(f)
-                                else openFileWithSystem(ctx, f)
+                                if (isSelecting) {
+                                    onToggleSelect(f.absolutePath)
+                                } else {
+                                    if (f.isDirectory) onNavigateTo(f)
+                                    else openFileWithSystem(ctx, f)
+                                }
                             },
-                            onLongClick = { actionTarget = f }
+                            onLongClick = { onStartSelect(f.absolutePath) }
                         )
                         .padding(horizontal = 14.dp, vertical = 9.dp)
                 ) {
@@ -741,8 +1033,8 @@ fun DirectoryBrowserScreen(
                         )
                         Spacer(Modifier.height(2.dp))
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(countOrSize, fontSize = 13.sp, color = Color(0xFF70757A))
-                            Text(dateStr, fontSize = 13.sp, color = Color(0xFF70757A))
+                            Text(countOrSize, fontSize = 13.sp, color = if (isSelected) Color(0xFF1F2D2B) else Color(0xFF70757A))
+                            Text(dateStr, fontSize = 13.sp, color = if (isSelected) Color(0xFF1F2D2B) else Color(0xFF70757A))
                         }
                     }
                 }
@@ -750,14 +1042,14 @@ fun DirectoryBrowserScreen(
             }
         }
 
-        if (clipboard != null) {
+        if (clipboard != null && !isSelecting) {
             Surface(tonalElevation = 4.dp, color = Color(0xFFF1F3F4)) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "${if (clipboard.isMove) "Move" else "Copy"}: ${clipboard.file.name}",
+                        "${if (clipboard.isMove) "Move" else "Copy"} ${clipboard.files.size} item(s)",
                         modifier = Modifier.weight(1f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -765,16 +1057,18 @@ fun DirectoryBrowserScreen(
                     )
                     TextButton(onClick = onClearClipboard) { Text("Cancel") }
                     Button(onClick = {
-                        val dest = File(state.current, clipboard.file.name)
                         thread {
                             try {
-                                if (clipboard.isMove) {
-                                    if (!clipboard.file.renameTo(dest)) {
-                                        clipboard.file.copyRecursively(dest, overwrite = true)
-                                        clipboard.file.deleteRecursively()
+                                for (src in clipboard.files) {
+                                    val dest = File(state.current, src.name)
+                                    if (clipboard.isMove) {
+                                        if (!src.renameTo(dest)) {
+                                            src.copyRecursively(dest, overwrite = true)
+                                            src.deleteRecursively()
+                                        }
+                                    } else {
+                                        src.copyRecursively(dest, overwrite = true)
                                     }
-                                } else {
-                                    clipboard.file.copyRecursively(dest, overwrite = true)
                                 }
                                 (ctx as? ComponentActivity)?.runOnUiThread {
                                     onClearClipboard()
@@ -791,95 +1085,17 @@ fun DirectoryBrowserScreen(
             }
         }
     }
-
-    actionTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { actionTarget = null },
-            title = { Text(target.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            text = {
-                Column {
-                    if (target.isDirectory) {
-                        TextButton(onClick = {
-                            actionTarget = null
-                            onNavigateTo(target)
-                        }, modifier = Modifier.fillMaxWidth()) { Text("Open folder") }
-                    } else {
-                        TextButton(onClick = {
-                            actionTarget = null
-                            openFileWithSystem(ctx, target)
-                        }, modifier = Modifier.fillMaxWidth()) { Text("Open") }
-                        TextButton(onClick = {
-                            actionTarget = null
-                            shareFileWithSystem(ctx, target)
-                        }, modifier = Modifier.fillMaxWidth()) { Text("Share") }
-                    }
-                    if (!target.isDirectory && connectedPeer != null && connectedToken != null) {
-                        TextButton(onClick = {
-                            actionTarget = null
-                            thread {
-                                try {
-                                    val mbps = LanShareEngine.uploadFileToRemote(connectedPeer.ip, connectedPeer.port, connectedToken, remotePath, target)
-                                    (ctx as? ComponentActivity)?.runOnUiThread {
-                                        Toast.makeText(ctx, "Sent to ${connectedPeer.name} (${String.format("%.1f", mbps)} MB/s)", Toast.LENGTH_SHORT).show()
-                                    }
-                                } catch (e: Exception) {
-                                    (ctx as? ComponentActivity)?.runOnUiThread {
-                                        Toast.makeText(ctx, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
-                        }, modifier = Modifier.fillMaxWidth()) { Text("Send to ${connectedPeer.name}") }
-                    }
-                    TextButton(onClick = {
-                        onSetClipboard(FileClipboard(target, isMove = false))
-                        actionTarget = null
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Copy") }
-                    TextButton(onClick = {
-                        onSetClipboard(FileClipboard(target, isMove = true))
-                        actionTarget = null
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Move") }
-                    TextButton(onClick = {
-                        renameTarget = target
-                        actionTarget = null
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Rename") }
-                    TextButton(onClick = {
-                        actionTarget = null
-                        target.deleteRecursively()
-                        onRefresh()
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Delete", color = Color(0xFFC62828)) }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { actionTarget = null }) { Text("Close") }
-            }
-        )
-    }
-
-    renameTarget?.let { target ->
-        var newName by remember(target) { mutableStateOf(target.name) }
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            title = { Text("Rename") },
-            text = { OutlinedTextField(value = newName, onValueChange = { newName = it }, singleLine = true) },
-            confirmButton = {
-                Button(onClick = {
-                    if (newName.isNotBlank()) {
-                        target.renameTo(File(target.parentFile, newName.trim()))
-                        onRefresh()
-                    }
-                    renameTarget = null
-                }) { Text("Save") }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
-            }
-        )
-    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CategoryFoldersScreen(
     state: Screen.CategoryFolders,
+    refreshTick: Int,
+    selectedPaths: Set<String>,
+    onUpdateVisiblePaths: (List<String>) -> Unit,
+    onStartSelect: (String) -> Unit,
+    onToggleSelect: (String) -> Unit,
     connectedPeer: DiscoveredPeer?,
     connectedToken: String?,
     remotePath: String,
@@ -887,26 +1103,43 @@ fun CategoryFoldersScreen(
 ) {
     val ctx = LocalContext.current
     val sel = state.selected
+    val isSelecting = selectedPaths.isNotEmpty()
+
     if (sel == null) {
+        LaunchedEffect(state.groups, refreshTick) {
+            onUpdateVisiblePaths(state.groups.map { it.folderPath })
+        }
         if (state.groups.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("No files found", color = Color.Gray)
             }
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
-                items(state.groups) { grp ->
+                items(state.groups, key = { it.folderPath }) { grp ->
+                    val isSelected = grp.folderPath in selectedPaths
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onSelectGroup(grp) }
+                            .background(if (isSelected) SelectedRowTeal else Color.White)
+                            .combinedClickable(
+                                onClick = {
+                                    if (isSelecting) onToggleSelect(grp.folderPath)
+                                    else onSelectGroup(grp)
+                                },
+                                onLongClick = { onStartSelect(grp.folderPath) }
+                            )
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
                         FolderListIcon(grp.folderName)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text(grp.folderName, fontSize = 16.sp, color = Color(0xFF202124))
-                            Text("${grp.files.size} items • ${StorageIndex.formatSize(grp.totalBytes)}", fontSize = 13.sp, color = Color(0xFF70757A))
+                            Text(
+                                "${grp.files.size} items • ${StorageIndex.formatSize(grp.totalBytes)}",
+                                fontSize = 13.sp,
+                                color = if (isSelected) Color(0xFF1F2D2B) else Color(0xFF70757A)
+                            )
                         }
                     }
                     HorizontalDivider(color = Color(0xFFECEEF2), modifier = Modifier.padding(start = 72.dp))
@@ -914,23 +1147,38 @@ fun CategoryFoldersScreen(
             }
         }
     } else {
+        LaunchedEffect(sel.files, refreshTick) {
+            onUpdateVisiblePaths(sel.files.map { it.path })
+        }
         LazyColumn(Modifier.fillMaxSize()) {
-            items(sel.files) { item ->
+            items(sel.files, key = { it.path }) { item ->
                 val f = File(item.path)
+                val isSelected = item.path in selectedPaths
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { openFileWithSystem(ctx, f) }
+                        .background(if (isSelected) SelectedRowTeal else Color.White)
+                        .combinedClickable(
+                            onClick = {
+                                if (isSelecting) onToggleSelect(item.path)
+                                else openFileWithSystem(ctx, f)
+                            },
+                            onLongClick = { onStartSelect(item.path) }
+                        )
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                 ) {
                     FileListIcon(item.name)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(item.name, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(StorageIndex.formatSize(item.size), fontSize = 12.sp, color = Color(0xFF70757A))
+                        Text(
+                            StorageIndex.formatSize(item.size),
+                            fontSize = 12.sp,
+                            color = if (isSelected) Color(0xFF1F2D2B) else Color(0xFF70757A)
+                        )
                     }
-                    if (connectedPeer != null && connectedToken != null) {
+                    if (!isSelecting && connectedPeer != null && connectedToken != null) {
                         TextButton(onClick = {
                             thread {
                                 try {
@@ -956,7 +1204,7 @@ fun CategoryFoldersScreen(
 @Composable
 fun AppsScreen() {
     val ctx = LocalContext.current
-    var selectedTab by remember { mutableIntStateOf(0) } // 0=Downloaded, 1=System, 2=All
+    var selectedTab by remember { mutableIntStateOf(0) }
     var apps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
     LaunchedEffect(Unit) {
         thread {
@@ -1015,38 +1263,65 @@ fun AppsScreen() {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun NewFiles24hScreen(connectedPeer: DiscoveredPeer?, connectedToken: String?, remotePath: String) {
+fun NewFiles24hScreen(
+    refreshTick: Int,
+    selectedPaths: Set<String>,
+    onUpdateVisiblePaths: (List<String>) -> Unit,
+    onStartSelect: (String) -> Unit,
+    onToggleSelect: (String) -> Unit,
+    connectedPeer: DiscoveredPeer?,
+    connectedToken: String?,
+    remotePath: String
+) {
     val ctx = LocalContext.current
     var items by remember { mutableStateOf<List<IndexedFile>>(emptyList()) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(refreshTick) {
         thread {
             val loaded = StorageIndex.queryNewFiles24h(ctx)
             (ctx as? ComponentActivity)?.runOnUiThread { items = loaded }
         }
     }
+    LaunchedEffect(items) {
+        onUpdateVisiblePaths(items.map { it.path })
+    }
+    val isSelecting = selectedPaths.isNotEmpty()
+
     if (items.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("No new files in the last 24 hours", color = Color.Gray)
         }
     } else {
         LazyColumn(Modifier.fillMaxSize()) {
-            items(items) { item ->
+            items(items, key = { it.path }) { item ->
                 val f = File(item.path)
+                val isSelected = item.path in selectedPaths
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { openFileWithSystem(ctx, f) }
+                        .background(if (isSelected) SelectedRowTeal else Color.White)
+                        .combinedClickable(
+                            onClick = {
+                                if (isSelecting) onToggleSelect(item.path)
+                                else openFileWithSystem(ctx, f)
+                            },
+                            onLongClick = { onStartSelect(item.path) }
+                        )
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                 ) {
                     FileListIcon(item.name)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(item.name, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("${item.folderName} • ${StorageIndex.formatSize(item.size)}", fontSize = 12.sp, color = Color(0xFF70757A))
+                        Text(
+                            "${item.folderName} • ${StorageIndex.formatSize(item.size)}",
+                            fontSize = 12.sp,
+                            color = if (isSelected) Color(0xFF1F2D2B) else Color(0xFF70757A)
+                        )
                     }
-                    if (connectedPeer != null && connectedToken != null) {
+                    if (!isSelecting && connectedPeer != null && connectedToken != null) {
                         TextButton(onClick = {
                             thread {
                                 try {
