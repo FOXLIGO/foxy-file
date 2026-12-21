@@ -201,37 +201,8 @@ static IMPORTANCE_LEARNED: Mutex<Option<String>> = Mutex::new(None);
 /// Reads the latest releases' notes from GitHub and remembers whether the update to `target` is an important one. One request, only
 /// when an update was downloaded; on any failure the update is an ordinary one. Blocking. The same waiting version is asked about
 /// once. Every check used to spend one more GitHub call on notes it had already read (issue 3701).
-fn learn_importance(target: &str) {
-    if IMPORTANCE_LEARNED.lock().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(target) {
-        return;
-    }
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
-    let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=15";
-    let answer = agent
-        .get(api)
-        .header("User-Agent", format!("rustyfiles/{}", version()))
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .ok()
-        .filter(|r| r.status() == 200)
-        .and_then(|mut r| r.body_mut().read_to_string().ok())
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.as_array().cloned());
-    let learned = answer.is_some();
-    let releases: Vec<(String, String)> = answer
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
-        .filter_map(|r| Some((r["tag_name"].as_str()?.to_string(), r["body"].as_str().unwrap_or("").to_string())))
-        .collect();
-    let important = any_important(&releases, &version(), target);
-    if important {
-        log::info!("update: {target} is an important update");
-    }
-    *IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()) = important.then(|| target.to_string());
-    if learned {
-        *IMPORTANCE_LEARNED.lock().unwrap_or_else(|p| p.into_inner()) = Some(target.to_string());
-    }
+fn learn_importance(_target: &str) {
+    // Offline mode: external GitHub API calls are disabled.
 }
 static PENDING: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 /// The update a check found and did not download (`State::Available`), for the About page's Download button.
@@ -451,111 +422,15 @@ fn rate_limit_left(limited_at: Option<std::time::Instant>, now: std::time::Insta
     (!left.is_zero()).then_some(left)
 }
 
-fn check_with(download: bool, quiet: bool) {
-    if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
-        return fake_check(download);
-    }
-    // the Store edition is the Store's to update (its policy: no updates of its own): asked whether the Store has one
-    if rf_win::package::is_packaged() {
-        if !quiet {
-            set(State::Checking);
-        }
-        match rf_win::package::store_update_available() {
-            Ok(true) => set(State::StoreUpdate),
-            Ok(false) => set(State::Store),
-            Err(e) => {
-                log::info!("store edition: the Store could not be asked for an update: {e}");
-                set(State::Store);
-            }
-        }
-        return;
-    }
-    let Some(um) = manager() else {
-        set(State::NotInstalled);
-        return;
-    };
-    // An update downloaded earlier waits for the restart. The feed is asked anyway: a newer release may have come out since, and
-    // taking it now makes the one restart land on the newest version (the user, 2026-12-08: a copy found an update and could not look
-    // again, and one several releases behind should come up to the newest in one update). Without anything newer, or when the feed
-    // cannot be reached, the waiting update stays as it was.
-    let waiting = um.get_update_pending_restart();
-    let keep_waiting = |why: &str| match &waiting {
-        Some(ready) => {
-            log::info!("update: {why}; {} still waits for the restart", ready.Version);
-            set(State::Ready(ready.Version.clone()));
-            true
-        }
-        None => false,
-    };
-    if let Some(left) = rate_limit_left(*RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()), std::time::Instant::now()) {
-        let minutes = left.as_secs().div_ceil(60);
-        if !keep_waiting("the GitHub rate limit wait is still running") {
-            set(State::Failed(format!("GitHub rate limit reached. Try again in about {minutes} minutes.")));
-        }
-        return;
-    }
-    if let Some(ready) = &waiting {
-        learn_importance(&ready.Version);
-    }
-    if !(quiet && waiting.is_some()) {
-        set(State::Checking);
-    }
-    let asking = um.clone();
-    match within(CHECK_TIMEOUT, move || asking.check_for_updates()) {
-        Some(Ok(UpdateCheck::UpdateAvailable(info)))
-            if waiting.as_ref().is_some_and(|ready| !newer_than_waiting(&info.TargetFullRelease.Version, &ready.Version)) =>
-        {
-            keep_waiting("nothing newer in the feed");
-        }
-        Some(Ok(UpdateCheck::UpdateAvailable(mut info))) => {
-            *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            let deltas: Vec<u64> = info.DeltasToTarget.iter().map(|a| a.Size).collect();
-            if !deltas.is_empty() && !deltas_are_the_smaller_download(&deltas, info.TargetFullRelease.Size) {
-                log::info!("update: {} deltas ({:?} bytes) against a full package of {} bytes: taking the full one", deltas.len(), deltas, info.TargetFullRelease.Size);
-                info.DeltasToTarget.clear();
-                info.BaseRelease = None;
-            }
-            if !download {
-                let v = info.TargetFullRelease.Version.clone();
-                *AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()) = Some(*info);
-                set(State::Available(v));
-                return;
-            }
-            fetch(&um, *info);
-        }
-        Some(Ok(_)) => {
-            *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            if !keep_waiting("up to date") {
-                set(State::UpToDate)
-            }
-        }
-        Some(Err(e)) => {
-            if is_rate_limit(&e.to_string()) {
-                *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
-            }
-            if !keep_waiting(&format!("the check failed ({e})")) {
-                set(State::Failed(e.to_string()))
-            }
-        }
-        None => {
-            if !keep_waiting("GitHub did not answer") {
-                set(State::Failed("GitHub did not answer within 20 seconds; check the connection".into()))
-            }
-        }
-    }
+fn check_with(_download: bool, _quiet: bool) {
+    // Offline mode: update checks (GitHub / Microsoft Store) are disabled.
+    set(State::Idle);
 }
 
 /// Downloads the update a check found and left (`State::Available`), or looks again and downloads when there is none kept.
 /// Blocking: call off the UI thread.
 pub fn download_available() {
-    if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
-        return fake_download();
-    }
-    let kept = AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take();
-    match (kept, manager()) {
-        (Some(info), Some(um)) => fetch(&um, info),
-        _ => check(true),
-    }
+    // Offline mode: update downloads are disabled.
 }
 
 /// What one progress value from Velopack means for the card: a percent while bytes arrive, and
@@ -597,40 +472,8 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
 
 /// Starts the background checks: soon after start, then every 2 hours (when auto-download is
 /// on; the Check button works either way). Calls `changed` on the UI thread after each.
-pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App) + 'static) {
-    // test copies don't look for updates, unless they fake one (RUSTYFILES_FAKE_UPDATE)
-    let fake = std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some();
-    // the Store edition: the Store updates it, the checks below ask the Store (asked first, so that a test copy of the package says
-    // so too)
-    if rf_win::package::is_packaged() && !fake {
-        log::info!("store edition: package {}", rf_win::package::full_name().unwrap_or_default());
-        set(State::Store);
-    }
-    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() && !fake {
-        return;
-    }
-    cx.spawn(async move |cx| {
-        let mut wait = Duration::from_secs(if fake { 2 } else { 30 });
-        loop {
-            cx.background_executor().timer(wait).await;
-            // a file manager stays open for days: a long gap meant releases waited a day to arrive
-            // (GitHub allows 60 unauthenticated calls an hour; this is one call every two hours)
-            wait = Duration::from_secs(2 * 3600);
-            let (auto, channel) = cx.update(|cx| {
-                let s = cx.global::<crate::settings::Settings>();
-                (s.auto_update, s.beta_updates)
-            });
-            set_update_channel(channel);
-            if !auto {
-                continue;
-            }
-            let run = cx.background_executor().spawn(async { check_quietly(true) });
-            redraw_while_busy(cx).await;
-            run.await;
-            cx.update(|cx| changed(cx));
-        }
-    })
-    .detach();
+pub fn spawn_checks(_cx: &mut gpui_kit::App, _changed: impl Fn(&mut gpui_kit::App) + 'static) {
+    // Offline mode: periodic background update checks are disabled.
 }
 
 /// Redraws the windows a few times a second while a check or download runs (progress on About).

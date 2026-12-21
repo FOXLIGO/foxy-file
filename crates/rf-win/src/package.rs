@@ -30,9 +30,8 @@ pub fn full_name() -> Option<String> {
 /// itself, not GitHub, since a release reaches the Store only after its certification. Blocking: off the UI thread. An error when
 /// the Store cannot be asked (a copy that is not from the Store, no network).
 pub fn store_update_available() -> anyhow::Result<bool> {
-    let store = windows::Services::Store::StoreContext::GetDefault()?;
-    let updates = store.GetAppAndOptionalStorePackageUpdatesAsync()?.join()?;
-    Ok(updates.Size()? > 0)
+    // Offline mode: Microsoft Store update checks are disabled.
+    Ok(false)
 }
 
 /// The path other programs and Windows are given to start rustyfiles: the registry (default file manager, Start with Windows),

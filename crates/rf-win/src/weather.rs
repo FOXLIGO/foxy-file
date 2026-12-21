@@ -221,64 +221,9 @@ pub fn http_get(url: &str, timeout_ms: u32) -> anyhow::Result<String> {
 }
 
 /// [`http_get`] with a body of at most `max_body` bytes (a published calendar of several years is bigger than a forecast).
-pub fn http_get_limited(url: &str, timeout_ms: u32, max_body: usize) -> anyhow::Result<String> {
-    use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpConnect,
-        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    };
-    use windows::core::{PCWSTR, w};
-    let (host, path) = split_https(url).ok_or_else(|| anyhow::anyhow!("not an https URL: {url}"))?;
-    let (host_w, path_w) = (crate::wide::wide(host), crate::wide::wide(path));
-    let started = std::time::Instant::now();
-    unsafe {
-        let agent = w!("rustyfiles-dock");
-        let mut session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
-        if session.is_null() {
-            // before Windows 8.1 there is no automatic proxy mode
-            session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
-        }
-        let session = nonnull(session, "WinHttpOpen")?;
-        let t = timeout_ms.min(i32::MAX as u32) as i32;
-        WinHttpSetTimeouts(session.0, t, t, t, t)?;
-        let connection = nonnull(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0), "WinHttpConnect")?;
-        let request = nonnull(
-            WinHttpOpenRequest(connection.0, w!("GET"), PCWSTR(path_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE),
-            "WinHttpOpenRequest",
-        )?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-        let mut status = 0u32;
-        let mut len = size_of::<u32>() as u32;
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut u32 as *mut _),
-            &mut len,
-            std::ptr::null_mut(),
-        )?;
-        anyhow::ensure!(status == 200, "{host} answered {status}");
-        let mut body: Vec<u8> = Vec::new();
-        let total_limit = Duration::from_millis(timeout_ms as u64 * 3);
-        loop {
-            anyhow::ensure!(started.elapsed() < total_limit, "{host} answered too slowly");
-            let mut avail = 0u32;
-            WinHttpQueryDataAvailable(request.0, &mut avail)?;
-            if avail == 0 {
-                break;
-            }
-            let at = body.len();
-            anyhow::ensure!(at + avail as usize <= max_body, "the answer of {host} is too big");
-            body.resize(at + avail as usize, 0);
-            let mut got = 0u32;
-            WinHttpReadData(request.0, body[at..].as_mut_ptr() as *mut _, avail, &mut got)?;
-            body.truncate(at + got as usize);
-            if got == 0 {
-                break;
-            }
-        }
-        Ok(String::from_utf8(body)?)
-    }
+pub fn http_get_limited(_url: &str, _timeout_ms: u32, _max_body: usize) -> anyhow::Result<String> {
+    // Offline mode: WinHTTP requests (weather & calendar feeds) are disabled.
+    anyhow::bail!("offline mode: external network requests are disabled")
 }
 
 /// What the dock holds for the weather: the city the user typed and the place it was found at (asked once per city, not every 30

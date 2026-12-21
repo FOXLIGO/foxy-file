@@ -550,8 +550,15 @@ pub(crate) fn read_source(from: &str) -> Result<Vec<u8>, String> {
 
 /// [`read_source`] with its own size limit. A list longer than the limit is an error that says so: it was cut at the limit before,
 /// and the store's theme list (1.17 MB) came out as "EOF while parsing a string".
+fn is_loopback_http(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:") || url.starts_with("http://localhost:")
+}
+
 pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
     if from.starts_with("http://") || from.starts_with("https://") {
+        if !is_loopback_http(from) {
+            return Err("offline mode: external network requests are disabled".into());
+        }
         let resp = agent().get(from).call().map_err(|e| e.to_string())?;
         if resp.status().as_u16() != 200 {
             return Err(format!("HTTP {}", resp.status().as_u16()));
@@ -601,19 +608,8 @@ fn downloads_in(releases: &serde_json::Value) -> Option<u64> {
 }
 
 /// One answer of GitHub's API, at most 8 MB (a page of a hundred releases with their files is about 1 MB).
-fn github_json(path: &str) -> Result<serde_json::Value, String> {
-    let resp = agent_with(std::time::Duration::from_secs(20))
-        .get(format!("https://api.github.com/{path}"))
-        .header("User-Agent", concat!("rustyfiles/", env!("CARGO_PKG_VERSION")))
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| e.to_string())?;
-    if resp.status().as_u16() != 200 {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let mut v = Vec::new();
-    resp.into_body().into_reader().take(8 << 20).read_to_end(&mut v).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&v).map_err(|e| e.to_string())
+fn github_json(_path: &str) -> Result<serde_json::Value, String> {
+    Err("offline mode: external network requests are disabled".into())
 }
 
 /// The numbers of the repository at `source`, from GitHub (blocking: call it off the UI thread). GitHub answers a computer
@@ -690,6 +686,9 @@ enum Got {
 /// One request for `url` from the byte the sink stands at. A transfer that breaks off is not an error here: the caller asks again
 /// from where it stopped.
 fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled: &dyn Fn() -> bool) -> Result<Got, String> {
+    if !is_loopback_http(url) {
+        return Err("offline mode: external network requests are disabled".into());
+    }
     let from = sink.done;
     let mut req = agent_with(body_limit).get(url);
     if from > 0 {
