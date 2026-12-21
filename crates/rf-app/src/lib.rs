@@ -636,7 +636,7 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() || std::env::var_os("RUSTYFILES_STATE_API").is_some() {
         state_api::apply(s.state_api, cx);
     }
-    dock::control::start_if_wanted(&s);
+    // Debloated low-RAM mode: Dock background process is disabled.
     // Win+E for the default file manager while no dock takes it (issue 44: Windows' newer Win+E skips the registry)
     shell::keylayer::watch_main(cx);
     // the folder organizer's watchers (only if a rule runs by itself); not in helper processes
@@ -683,7 +683,7 @@ fn open_main_window_handle(
     match crate::look::window::open_root_window_now(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx))) {
         Ok((handle, ws)) => {
             // (the first main window after an update opens the "What's new" tab; a window of a picker or a side process never comes here)
-            whats_new::offer(cx);
+            // Debloated: What's New tab popup disabled.
             Some((handle, ws))
         }
         Err(e) => {
@@ -1254,7 +1254,8 @@ pub fn main() {
     // Not for a test copy that runs beside the real app.
     if std::env::args().nth(1).as_deref() == Some(background::START_ARG) && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() {
         let age = rf_win::process_age_ms();
-        let started = dock::control::start_early(&settings::Settings::load());
+        // Debloated low-RAM mode: Dock early start disabled.
+        let started = false;
         let after_explorer = rf_win::explorer_age_ms().map(|e| e.saturating_sub(rf_win::process_age_ms()));
         log::info!(
             target: "rustyfiles::start",

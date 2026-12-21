@@ -1,5 +1,7 @@
 package com.foxligo.rustyfile
 
+import android.content.Context
+import android.net.wifi.WifiManager
 import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
@@ -47,12 +49,23 @@ data class RemoteEntry(
     val size: Long
 )
 
+data class TransferStats(
+    val fileName: String,
+    val bytesDone: Long,
+    val totalBytes: Long,
+    val mbPerSec: Double
+)
+
 enum class ApprovalStatus { PENDING, APPROVED, REJECTED }
 
 object LanShareEngine {
     const val DISCOVERY_PORT = 45454
     private const val MAX_PIN_ATTEMPTS = 5
     private const val LOCKOUT_MS = 60_000L
+
+    // High-throughput LAN buffers: 1 MiB I/O chunks + 4 MiB TCP socket window for 5/6/7 GHz WiFi.
+    private const val IO_CHUNK_BYTES = 1024 * 1024
+    private const val SOCKET_BUF_BYTES = 4 * 1024 * 1024
 
     val myDeviceId: String = UUID.randomUUID().toString().replace("-", "").take(16)
     val myDeviceName: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
@@ -67,9 +80,13 @@ object LanShareEngine {
         private set
     @Volatile var sharedRoot: File? = null
         private set
+    @Volatile var activeTransfer: TransferStats? = null
+        private set
 
     private var serverSocket: ServerSocket? = null
     private var discoveryStarted = false
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var appContext: Context? = null
 
     val peers = ConcurrentHashMap<String, DiscoveredPeer>()
     val pending = ConcurrentHashMap<String, PendingRequest>()
@@ -78,6 +95,35 @@ object LanShareEngine {
     private val failedAttempts = ConcurrentHashMap<String, Pair<Int, Long>>()
 
     @Volatile var onStateChanged: (() -> Unit)? = null
+
+    fun init(ctx: Context) {
+        appContext = ctx.applicationContext
+        startDiscovery()
+    }
+
+    private fun acquireHighPerfWifiLock() {
+        val ctx = appContext ?: return
+        try {
+            if (wifiLock?.isHeld == true) return
+            val wm = ctx.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "FoxyFile:HighSpeedLAN").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {}
+    }
 
     fun isPrivateLan(addr: InetAddress): Boolean {
         if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
@@ -116,7 +162,7 @@ object LanShareEngine {
     fun startDiscovery() {
         if (discoveryStarted) return
         discoveryStarted = true
-        thread(isDaemon = true, name = "rf-android-discovery") {
+        thread(isDaemon = true, name = "foxy-android-discovery") {
             var sock: DatagramSocket? = null
             try {
                 sock = DatagramSocket(DISCOVERY_PORT).apply {
@@ -150,9 +196,7 @@ object LanShareEngine {
                                 }
                             }
                         }
-                    } catch (_: Exception) {
-                        // Timeout or malformed packet
-                    }
+                    } catch (_: Exception) {}
 
                     val now = System.currentTimeMillis()
                     val removed = peers.entries.removeIf { now - it.value.lastSeenMs > 10_000L }
@@ -182,15 +226,18 @@ object LanShareEngine {
     fun startSharing(root: File) {
         stopSharing()
         startDiscovery()
+        acquireHighPerfWifiLock()
         sharedRoot = root
         currentPin = String.format("%06d", random.nextInt(1_000_000))
-        val ss = ServerSocket(0)
+        val ss = ServerSocket(0).apply {
+            receiveBufferSize = SOCKET_BUF_BYTES
+        }
         serverSocket = ss
         serverPort = ss.localPort
         isSharing = true
         onStateChanged?.invoke()
 
-        thread(isDaemon = true, name = "rf-android-http") {
+        thread(isDaemon = true, name = "foxy-android-http") {
             while (isSharing) {
                 try {
                     val client = ss.accept()
@@ -199,6 +246,9 @@ object LanShareEngine {
                         client.close()
                         continue
                     }
+                    client.tcpNoDelay = true
+                    client.sendBufferSize = SOCKET_BUF_BYTES
+                    client.receiveBufferSize = SOCKET_BUF_BYTES
                     thread(isDaemon = true) { handleClient(client) }
                 } catch (_: Exception) {
                     if (!isSharing) break
@@ -214,6 +264,7 @@ object LanShareEngine {
         pending.clear()
         approvals.clear()
         tokens.clear()
+        releaseWifiLock()
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
         onStateChanged?.invoke()
@@ -251,8 +302,8 @@ object LanShareEngine {
     private fun handleClient(socket: Socket) {
         socket.use { s ->
             s.soTimeout = 30_000
-            val input = BufferedInputStream(s.getInputStream())
-            val output = BufferedOutputStream(s.getOutputStream())
+            val input = BufferedInputStream(s.getInputStream(), IO_CHUNK_BYTES)
+            val output = BufferedOutputStream(s.getOutputStream(), IO_CHUNK_BYTES)
             val reader = BufferedReader(InputStreamReader(input, Charsets.UTF_8))
             val reqLine = reader.readLine() ?: return
             val parts = reqLine.trim().split(" ")
@@ -346,7 +397,7 @@ object LanShareEngine {
                     val head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${file.length()}\r\nConnection: close\r\n\r\n"
                     output.write(head.toByteArray(Charsets.UTF_8))
                     FileInputStream(file).use { fis ->
-                        val b = ByteArray(65536)
+                        val b = ByteArray(IO_CHUNK_BYTES)
                         while (true) {
                             val n = fis.read(b)
                             if (n <= 0) break
@@ -364,8 +415,8 @@ object LanShareEngine {
                     }
                     val dir = safeResolve(dirRel) ?: return writeJson(output, 403, """{"error":"invalid folder"}""")
                     val dest = File(dir, name)
-                    FileOutputStream(dest).use { fos ->
-                        val b = ByteArray(65536)
+                    BufferedOutputStream(FileOutputStream(dest), IO_CHUNK_BYTES).use { fos ->
+                        val b = ByteArray(IO_CHUNK_BYTES)
                         var remaining = contentLen
                         while (remaining > 0) {
                             val toRead = minOf(b.size.toLong(), remaining).toInt()
@@ -374,6 +425,7 @@ object LanShareEngine {
                             fos.write(b, 0, n)
                             remaining -= n
                         }
+                        fos.flush()
                     }
                     writeJson(output, 200, """{"status":"uploaded"}""")
                 }
@@ -407,7 +459,7 @@ object LanShareEngine {
         return ""
     }
 
-    // --- Client calls to connect to PC or another Phone (enforces private LAN IP) ---
+    // --- Client calls with High-Perf WiFiLock & 1 MiB streaming + live MB/s reporting ---
 
     fun pairWithPeer(ip: String, port: Int, pin: String): Result<String> {
         val addr = InetAddress.getByName(ip)
@@ -459,38 +511,96 @@ object LanShareEngine {
         }
     }
 
-    fun downloadRemoteFile(ip: String, port: Int, token: String, relPath: String, destFile: File) {
+    fun downloadRemoteFile(ip: String, port: Int, token: String, relPath: String, destFile: File): Double {
         val addr = InetAddress.getByName(ip)
         require(isPrivateLan(addr)) { "Non-LAN IP blocked" }
-        val enc = URLEncoder.encode(relPath, "UTF-8")
-        val conn = (URL("http://$ip:$port/api/download?path=$enc").openConnection() as HttpURLConnection).apply {
-            setRequestProperty("Authorization", "Bearer $token")
-            connectTimeout = 5000
-            readTimeout = 60000
-        }
-        conn.inputStream.use { ins ->
-            FileOutputStream(destFile).use { fos -> ins.copyTo(fos) }
+        acquireHighPerfWifiLock()
+        try {
+            val enc = URLEncoder.encode(relPath, "UTF-8")
+            val conn = (URL("http://$ip:$port/api/download?path=$enc").openConnection() as HttpURLConnection).apply {
+                setRequestProperty("Authorization", "Bearer $token")
+                connectTimeout = 5000
+                readTimeout = 60000
+            }
+            val total = conn.contentLengthLong.coerceAtLeast(0L)
+            val started = System.nanoTime()
+            var done = 0L
+            var lastUi = started
+            BufferedInputStream(conn.inputStream, IO_CHUNK_BYTES).use { ins ->
+                BufferedOutputStream(FileOutputStream(destFile), IO_CHUNK_BYTES).use { fos ->
+                    val buf = ByteArray(IO_CHUNK_BYTES)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                        done += n
+                        val now = System.nanoTime()
+                        if (now - lastUi > 150_000_000L) {
+                            lastUi = now
+                            val secs = ((now - started) / 1e9).coerceAtLeast(0.01)
+                            activeTransfer = TransferStats(destFile.name, done, total, (done / (1024.0 * 1024.0)) / secs)
+                            onStateChanged?.invoke()
+                        }
+                    }
+                    fos.flush()
+                }
+            }
+            val secs = ((System.nanoTime() - started) / 1e9).coerceAtLeast(0.01)
+            return (done / (1024.0 * 1024.0)) / secs
+        } finally {
+            activeTransfer = null
+            if (!isSharing) releaseWifiLock()
+            onStateChanged?.invoke()
         }
     }
 
-    fun uploadFileToRemote(ip: String, port: Int, token: String, remoteDir: String, localFile: File) {
+    fun uploadFileToRemote(ip: String, port: Int, token: String, remoteDir: String, localFile: File): Double {
         val addr = InetAddress.getByName(ip)
         require(isPrivateLan(addr)) { "Non-LAN IP blocked" }
-        val encDir = URLEncoder.encode(remoteDir, "UTF-8")
-        val encName = URLEncoder.encode(localFile.name, "UTF-8")
-        val conn = (URL("http://$ip:$port/api/upload?path=$encDir&name=$encName").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            setFixedLengthStreamingMode(localFile.length())
-            setRequestProperty("Authorization", "Bearer $token")
-            connectTimeout = 5000
-            readTimeout = 60000
-        }
-        conn.outputStream.use { os ->
-            FileInputStream(localFile).use { fis -> fis.copyTo(os) }
-        }
-        if (conn.responseCode !in 200..299) {
-            throw Exception("Upload failed: HTTP ${conn.responseCode}")
+        acquireHighPerfWifiLock()
+        try {
+            val encDir = URLEncoder.encode(remoteDir, "UTF-8")
+            val encName = URLEncoder.encode(localFile.name, "UTF-8")
+            val total = localFile.length()
+            val conn = (URL("http://$ip:$port/api/upload?path=$encDir&name=$encName").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setFixedLengthStreamingMode(total)
+                setRequestProperty("Authorization", "Bearer $token")
+                connectTimeout = 5000
+                readTimeout = 60000
+            }
+            val started = System.nanoTime()
+            var done = 0L
+            var lastUi = started
+            BufferedOutputStream(conn.outputStream, IO_CHUNK_BYTES).use { os ->
+                BufferedInputStream(FileInputStream(localFile), IO_CHUNK_BYTES).use { fis ->
+                    val buf = ByteArray(IO_CHUNK_BYTES)
+                    while (true) {
+                        val n = fis.read(buf)
+                        if (n <= 0) break
+                        os.write(buf, 0, n)
+                        done += n
+                        val now = System.nanoTime()
+                        if (now - lastUi > 150_000_000L) {
+                            lastUi = now
+                            val secs = ((now - started) / 1e9).coerceAtLeast(0.01)
+                            activeTransfer = TransferStats(localFile.name, done, total, (done / (1024.0 * 1024.0)) / secs)
+                            onStateChanged?.invoke()
+                        }
+                    }
+                    os.flush()
+                }
+            }
+            if (conn.responseCode !in 200..299) {
+                throw Exception("Upload failed: HTTP ${conn.responseCode}")
+            }
+            val secs = ((System.nanoTime() - started) / 1e9).coerceAtLeast(0.01)
+            return (done / (1024.0 * 1024.0)) / secs
+        } finally {
+            activeTransfer = null
+            if (!isSharing) releaseWifiLock()
+            onStateChanged?.invoke()
         }
     }
 }

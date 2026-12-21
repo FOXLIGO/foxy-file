@@ -23,7 +23,8 @@ pub const DISCOVERY_PORT: u16 = 45454;
 const MAX_PIN_ATTEMPTS: u32 = 5;
 const LOCKOUT_SECS: u64 = 60;
 const MAX_JSON_BODY: usize = 64 * 1024;
-const MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_UPLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+const IO_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB high-speed WiFi LAN buffer
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveredPeer {
@@ -426,9 +427,10 @@ pub fn status() -> ShareStatus {
 }
 
 fn handle_client(mut stream: TcpStream, addr: SocketAddr, st: &ServerState) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let mut reader = BufReader::new(match stream.try_clone() {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     });
@@ -553,7 +555,17 @@ fn handle_client(mut stream: TcpStream, addr: SocketAddr, st: &ServerState) {
             if stream.write_all(head.as_bytes()).is_err() {
                 return;
             }
-            let _ = std::io::copy(&mut file, &mut stream);
+            let mut buf = vec![0u8; IO_CHUNK_BYTES];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stream.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         ("POST", "/api/upload") => {
             if !authorized(&headers, st) {
@@ -572,11 +584,12 @@ fn handle_client(mut stream: TcpStream, addr: SocketAddr, st: &ServerState) {
                 return write_json(&mut stream, 403, r#"{"error":"invalid target folder"}"#);
             };
             let dest = dir_path.join(&name);
-            let Ok(mut out) = fs::File::create(&dest) else {
+            let Ok(out) = fs::File::create(&dest) else {
                 return write_json(&mut stream, 500, r#"{"error":"cannot create file"}"#);
             };
+            let mut writer = std::io::BufWriter::with_capacity(IO_CHUNK_BYTES, out);
             let mut limited = reader.take(total_len);
-            if std::io::copy(&mut limited, &mut out).is_err() {
+            if std::io::copy(&mut limited, &mut writer).is_err() || writer.flush().is_err() {
                 let _ = fs::remove_file(&dest);
                 return write_json(&mut stream, 500, r#"{"error":"upload failed"}"#);
             }
